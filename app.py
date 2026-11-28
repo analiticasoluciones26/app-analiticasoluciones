@@ -1,0 +1,3079 @@
+# -*- coding: utf-8 -*-
+"""
+Analítica Soluciones · Portal (acceso, cliente y administración)
+Ejecutar local:  py -m streamlit run app.py
+
+Estructura esperada:
+    app.py
+    requirements.txt
+    .streamlit/secrets.toml     (SUPABASE_URL, SUPABASE_KEY, opcional SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS)
+    assets/logo.png
+"""
+from __future__ import annotations
+
+import base64
+import calendar
+import html as _html
+import io
+import re
+import smtplib
+import urllib.parse
+from datetime import date, datetime, time, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+from PIL import Image
+from supabase import Client, create_client
+
+# ══════════════════════════════════════════════════════════════════════
+#  CONFIGURACIÓN  (alineada con el esquema real de Supabase)
+# ══════════════════════════════════════════════════════════════════════
+BASE_DIR = Path(__file__).parent
+LOGO_PATH = BASE_DIR / "assets" / "logo.png"
+
+ESTADO_POR_INICIAR = "pausado"
+ESTADO_EN_CURSO = "activo"
+ESTADO_TERMINADO = "terminado"
+ESTADOS_FORM = [ESTADO_POR_INICIAR, ESTADO_EN_CURSO, ESTADO_TERMINADO]
+ETIQUETA_ESTADO = {
+    ESTADO_EN_CURSO: "En curso",
+    ESTADO_TERMINADO: "Terminados",
+    ESTADO_POR_INICIAR: "Por iniciar",
+}
+
+ETAPAS_PROYECTO = [
+    (1, "Entrevista"),
+    (2, "Informe/bitácora"),
+    (3, "Desarrollo"),
+    (4, "MVP"),
+    (5, "Prueba 15 días"),
+    (6, "Ajustes"),
+    (7, "Despliegue"),
+]
+
+TIPOS_PROYECTO = [
+    "Aplicación web",
+    "Tutoría",
+    "Continuidad",
+    "Análisis de datos",
+    "Automatización",
+    "Consultoría",
+    "Otro",
+]
+PRIORIDADES = ["Baja", "Media", "Alta"]
+ESCALA_1_5 = [1, 2, 3, 4, 5]
+TIPOS_BLOQUEO = ["Personal", "Vacaciones", "Ocupado"]
+
+COMUNAS_POR_REGION: dict[str, list[str]] = {
+    "Arica y Parinacota": ["Arica", "Camarones", "General Lagos", "Putre"],
+    "Tarapacá": ["Alto Hospicio", "Camiña", "Colchane", "Huara", "Iquique", "Pica", "Pozo Almonte"],
+    "Antofagasta": [
+        "Antofagasta", "Calama", "María Elena", "Mejillones", "Ollagüe",
+        "San Pedro de Atacama", "Sierra Gorda", "Taltal", "Tocopilla",
+    ],
+    "Atacama": [
+        "Alto del Carmen", "Caldera", "Chañaral", "Copiapó", "Diego de Almagro",
+        "Freirina", "Huasco", "Tierra Amarilla", "Vallenar",
+    ],
+    "Coquimbo": [
+        "Andacollo", "Canela", "Combarbalá", "Coquimbo", "Illapel", "La Higuera",
+        "La Serena", "Los Vilos", "Monte Patria", "Ovalle", "Paihuano",
+        "Punitaqui", "Río Hurtado", "Salamanca", "Vicuña",
+    ],
+    "Valparaíso": [
+        "Algarrobo", "Cabildo", "Calera", "Calle Larga", "Cartagena", "Casablanca",
+        "Catemu", "Concón", "El Quisco", "El Tabo", "Hijuelas", "Isla de Pascua",
+        "Juan Fernández", "La Cruz", "La Ligua", "Limache", "Llaillay", "Los Andes",
+        "Nogales", "Olmué", "Panquehue", "Papudo", "Petorca", "Puchuncaví", "Putaendo",
+        "Quillota", "Quilpué", "Quintero", "Rinconada", "San Antonio", "San Esteban",
+        "San Felipe", "Santa María", "Santo Domingo", "Valparaíso", "Villa Alemana",
+        "Viña del Mar", "Zapallar",
+    ],
+    "Metropolitana de Santiago": [
+        "Alhué", "Buin", "Calera de Tango", "Cerrillos", "Cerro Navia", "Colina",
+        "Conchalí", "Curacaví", "El Bosque", "El Monte", "Estación Central",
+        "Huechuraba", "Independencia", "Isla de Maipo", "La Cisterna", "La Florida",
+        "La Granja", "La Pintana", "La Reina", "Lampa", "Las Condes", "Lo Barnechea",
+        "Lo Espejo", "Lo Prado", "Macul", "Maipú", "María Pinto", "Melipilla",
+        "Ñuñoa", "Padre Hurtado", "Paine", "Pedro Aguirre Cerda", "Peñaflor",
+        "Peñalolén", "Pirque", "Providencia", "Pudahuel", "Puente Alto", "Quilicura",
+        "Quinta Normal", "Recoleta", "Renca", "San Bernardo", "San Joaquín",
+        "San José de Maipo", "San Miguel", "San Pedro", "San Ramón", "Santiago",
+        "Talagante", "Tiltil", "Vitacura",
+    ],
+    "O'Higgins": [
+        "Chépica", "Chimbarongo", "Codegua", "Coinco", "Coltauco", "Doñihue",
+        "Graneros", "La Estrella", "Las Cabras", "Litueche", "Lolol", "Machalí",
+        "Malloa", "Marchihue", "Mostazal", "Nancagua", "Navidad", "Olivar",
+        "Palmilla", "Paredones", "Peralillo", "Peumo", "Pichidegua", "Pichilemu",
+        "Placilla", "Pumanque", "Quinta de Tilcoco", "Rancagua", "Rengo", "Requínoa",
+        "San Fernando", "San Vicente", "Santa Cruz",
+    ],
+    "Maule": [
+        "Cauquenes", "Chanco", "Colbún", "Constitución", "Curepto", "Curicó",
+        "Empedrado", "Hualañé", "Licantén", "Linares", "Longaví", "Maule", "Molina",
+        "Parral", "Pelarco", "Pelluhue", "Pencahue", "Rauco", "Retiro", "Río Claro",
+        "Romeral", "Sagrada Familia", "San Clemente", "San Javier", "San Rafael",
+        "Talca", "Teno", "Vichuquén", "Villa Alegre", "Yerbas Buenas",
+    ],
+    "Ñuble": [
+        "Bulnes", "Chillán", "Chillán Viejo", "Cobquecura", "Coelemu", "Coihueco",
+        "El Carmen", "Ninhue", "Ñiquén", "Pemuco", "Pinto", "Portezuelo", "Quillón",
+        "Quirihue", "Ránquil", "San Carlos", "San Fabián", "San Ignacio",
+        "San Nicolás", "Treguaco", "Yungay",
+    ],
+    "Biobío": [
+        "Alto Biobío", "Antuco", "Arauco", "Cabrero", "Cañete", "Chiguayante",
+        "Concepción", "Contulmo", "Coronel", "Curanilahue", "Florida", "Hualpén",
+        "Hualqui", "Laja", "Lebu", "Los Álamos", "Los Ángeles", "Lota", "Mulchén",
+        "Nacimiento", "Negrete", "Penco", "Quilaco", "Quilleco", "San Pedro de la Paz",
+        "San Rosendo", "Santa Bárbara", "Santa Juana", "Talcahuano", "Tirúa",
+        "Tomé", "Tucapel", "Yumbel",
+    ],
+    "La Araucanía": [
+        "Angol", "Carahue", "Cholchol", "Collipulli", "Cunco", "Curacautín",
+        "Curarrehue", "Ercilla", "Freire", "Galvarino", "Gorbea", "Lautaro",
+        "Loncoche", "Lonquimay", "Los Sauces", "Lumaco", "Melipeuco",
+        "Nueva Imperial", "Padre Las Casas", "Perquenco", "Pitrufquén", "Pucón",
+        "Purén", "Renaico", "Saavedra", "Temuco", "Teodoro Schmidt", "Toltén",
+        "Traiguén", "Victoria", "Vilcún", "Villarrica",
+    ],
+    "Los Ríos": [
+        "Corral", "Futrono", "La Unión", "Lago Ranco", "Lanco", "Los Lagos",
+        "Máfil", "Mariquina", "Paillaco", "Panguipulli", "Río Bueno", "Valdivia",
+    ],
+    "Los Lagos": [
+        "Ancud", "Calbuco", "Castro", "Chaitén", "Chonchi", "Cochamó", "Curaco de Vélez",
+        "Dalcahue", "Fresia", "Frutillar", "Futaleufú", "Hualaihué", "Llanquihue",
+        "Los Muermos", "Maullín", "Osorno", "Palena", "Puerto Montt", "Puerto Octay",
+        "Puerto Varas", "Puqueldón", "Purranque", "Puyehue", "Queilén", "Quellón",
+        "Quemchi", "Quinchao", "Río Negro", "San Juan de la Costa", "San Pablo",
+    ],
+    "Aysén": [
+        "Aysén", "Chile Chico", "Cisnes", "Cochrane", "Coyhaique", "Guaitecas",
+        "Lago Verde", "O'Higgins", "Río Ibáñez", "Tortel",
+    ],
+    "Magallanes": [
+        "Antártica", "Cabo de Hornos", "Laguna Blanca", "Natales", "Porvenir",
+        "Primavera", "Punta Arenas", "Río Verde", "San Gregorio", "Timaukel",
+        "Torres del Paine",
+    ],
+}
+REGIONES = list(COMUNAS_POR_REGION.keys())
+
+MESES = [
+    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+    "septiembre", "octubre", "noviembre", "diciembre",
+]
+MESES_CORTO = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+DIAS_SEMANA = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+
+DIAS_MAP_1_7 = {
+    "Lun": 1,
+    "Mar": 2,
+    "Mié": 3,
+    "Jue": 4,
+    "Vie": 5,
+    "Sáb": 6,
+    "Dom": 7,
+}
+NUM_A_DIA = {v: k for k, v in DIAS_MAP_1_7.items()}
+
+
+def dia_a_weekday(ds: int) -> int:
+    """Convierte 1..7 (Lun..Dom) a 0..6 de Python datetime.weekday()."""
+    if 1 <= ds <= 7:
+        return ds - 1
+    return ds % 7
+
+NAVY = "#131e3a"
+AMARILLO = "#f2d900"
+C_EN_CURSO = "#405474"
+C_TERMINADO = "#1e896f"
+C_POR_INICIAR = "#aebed4"
+COLOR_ESTADO = {
+    ESTADO_EN_CURSO: C_EN_CURSO,
+    ESTADO_TERMINADO: C_TERMINADO,
+    ESTADO_POR_INICIAR: C_POR_INICIAR,
+}
+
+NAV_ADMIN = [
+    ("dashboard", "Dashboard", ":material/grid_view:"),
+    ("registrar", "Registrar proyecto", ":material/add:"),
+    ("planillas", "Cargar planillas", ":material/description:"),
+    ("proyectos", "Proyectos", ":material/folder:"),
+    ("clientes", "Clientes", ":material/group:"),
+    ("tutorias", "Tutorías", ":material/school:"),
+    ("personal", "Personal", ":material/schedule:"),
+    ("calendario", "Calendario", ":material/calendar_month:"),
+    ("informes", "Informes", ":material/bar_chart:"),
+]
+PAGINAS_ADMIN = {n[0] for n in NAV_ADMIN}
+PAGINAS_CLIENTE = {"cliente_inicio", "cliente_perfil"}
+
+COLS = {
+    "administrador": ["id_admin", "auth_user_id", "rut", "nombre", "correo", "telefono"],
+    "cliente": [
+        "id_cliente", "auth_user_id", "rut", "nombre_cliente", "nombre_empresa",
+        "correo_cliente", "telefono_cliente", "comuna_cliente", "region_cliente",
+    ],
+    "proyecto": [
+        "id_proyecto", "id_cliente", "id_proyecto_origen", "nombre_proyecto", "objetivo",
+        "tipo_proyecto", "prioridad_proyecto", "frecuencia", "impacto", "urgencia",
+        "factibilidad", "puntaje_prioridad", "estado_proyecto", "fecha_inicio",
+        "fecha_termino_estimada", "fecha_termino_real", "presupuesto",
+    ],
+    "etapa": ["id_etapa", "nombre_etapa", "orden"],
+    "proyecto_etapa": ["id_proyecto_etapa", "id_proyecto", "id_etapa", "fecha_etapa", "created_at"],
+    "tutoria": ["id_tutoria", "nombre", "fecha_inicio", "fecha_fin", "created_at"],
+    "tutoria_horario": ["id_tutoria_horario", "id_tutoria", "dia_semana", "hora_inicio", "hora_fin"],
+    "horario_trabajo": [
+        "id_horario", "dia_semana", "hora_inicio", "hora_fin",
+        "vigente_desde", "vigente_hasta", "activo", "created_at",
+    ],
+    "bloqueo_horario": [
+        "id_bloqueo", "tipo", "motivo", "fecha_inicio", "fecha_fin",
+        "hora_inicio", "hora_fin", "created_at",
+    ],
+    "mensaje_contacto": [
+        "id_mensaje", "id_cliente", "id_proyecto", "asunto", "mensaje", "estado_envio", "created_at",
+    ],
+    "carga_plantilla": [
+        "id_carga", "nombre_archivo", "tipo_plantilla", "estado_carga",
+        "filas_total", "filas_error", "detalle_errores", "created_at",
+    ],
+}
+
+# ══════════════════════════════════════════════════════════════════════
+#  PÁGINA
+# ══════════════════════════════════════════════════════════════════════
+try:
+    _icono = Image.open(LOGO_PATH)
+except Exception:  # noqa: BLE001
+    _icono = "📊"
+
+st.set_page_config(
+    page_title="Analítica Soluciones",
+    page_icon=_icono,
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+ss = st.session_state
+ss.setdefault("pantalla", "inicio")
+ss.setdefault("rol", None)
+ss.setdefault("usuario", None)
+
+# ══════════════════════════════════════════════════════════════════════
+#  UTILIDADES
+# ══════════════════════════════════════════════════════════════════════
+ICONOS = {
+    "user": '<circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/>',
+    "shield": (
+        '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1'
+        'c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>'
+        '<path d="m9 12 2 2 4-4"/>'
+    ),
+    "help": '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
+    "alert": (
+        '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/>'
+        '<path d="M12 9v4"/><path d="M12 17h.01"/>'
+    ),
+    "info": '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+    "lock": '<circle cx="12" cy="16" r="1"/><rect x="3" y="10" width="18" height="12" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/>',
+    "check": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+    "spark": (
+        '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 '
+        '9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 '
+        '.964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/>'
+    ),
+}
+
+
+def svg(nombre: str, size: int = 18, color: str = "currentColor") -> str:
+    return (
+        f'<svg width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
+        f'style="flex:none">{ICONOS[nombre]}</svg>'
+    )
+
+
+def md(s: str):
+    limpio_txt = " ".join(l.strip() for l in s.strip().splitlines() if l.strip())
+    st.markdown(limpio_txt.replace("$", "&#36;"), unsafe_allow_html=True)
+
+
+def esc(x) -> str:
+    return _html.escape(str(x)) if x is not None else ""
+
+
+def limpio(x):
+    try:
+        if x is None or pd.isna(x):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return x
+
+
+def clp(n) -> str:
+    n = limpio(n)
+    if n is None:
+        return "$0"
+    return "$" + f"{float(n):,.0f}".replace(",", ".")
+
+
+def pct(x: float) -> str:
+    return f"{x:.1f}".replace(".", ",")
+
+
+def fecha_txt(x) -> str:
+    x = limpio(x)
+    if x is None:
+        return "—"
+    d = pd.to_datetime(x, errors="coerce")
+    return "—" if pd.isna(d) else d.strftime("%d/%m/%Y")
+
+
+def fecha_corta_txt(x) -> str:
+    x = limpio(x)
+    if x is None:
+        return "—"
+    d = pd.to_datetime(x, errors="coerce")
+    if pd.isna(d):
+        return "—"
+    return f"{d.day} {MESES_CORTO[d.month - 1]} {d.year}"
+
+
+def hora_txt(x) -> str:
+    x = limpio(x)
+    return "" if x is None else str(x)[:5]
+
+
+def entero(x):
+    x = limpio(x)
+    try:
+        return None if x is None else int(float(x))
+    except (TypeError, ValueError):
+        return None
+
+
+def norm_rut(s: str | None) -> str:
+    raw = re.sub(r"[^0-9kK]", "", (s or "").strip().upper())
+    if len(raw) < 2:
+        return (s or "").strip()
+    cuerpo, dv = raw[:-1], raw[-1]
+    cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
+    return f"{cuerpo_fmt}-{dv}"
+
+
+def limpia_rut_cmp(s: str | None) -> str:
+    return re.sub(r"[^0-9kK]", "", (s or "").strip().upper())
+
+
+def valida_rut(s: str | None) -> bool:
+    raw = limpia_rut_cmp(s)
+    if len(raw) < 2:
+        return False
+    cuerpo, dv = raw[:-1], raw[-1]
+    if not cuerpo.isdigit():
+        return False
+    suma, mult = 0, 2
+    for ch in reversed(cuerpo):
+        suma += int(ch) * mult
+        mult = 2 if mult == 7 else mult + 1
+    resto = 11 - (suma % 11)
+    dv_calc = "0" if resto == 11 else "K" if resto == 10 else str(resto)
+    return dv == dv_calc
+
+
+def tiene_puntos_y_guion(s: str | None) -> bool:
+    """Exige explícitamente formato con puntos y guion (ej: 12.345.678-9)."""
+    txt = (s or "").strip().upper()
+    return bool(re.fullmatch(r"\d{1,2}\.\d{3}\.\d{3}-[0-9K]", txt))
+
+
+def norm_estado(v) -> str:
+    s = (limpio(v) or "").strip().lower()
+    if s in (ESTADO_TERMINADO, "terminado", "terminada", "finalizado", "completado", "entregado"):
+        return ESTADO_TERMINADO
+    if s in (ESTADO_EN_CURSO, "activo", "activa", "en curso", "iniciado"):
+        return ESTADO_EN_CURSO
+    return ESTADO_POR_INICIAR
+
+
+def es_tipo(valor, prefijo: str) -> bool:
+    return (limpio(valor) or "").strip().lower().startswith(prefijo)
+
+
+@st.cache_resource(show_spinner=False)
+def logo_b64() -> str:
+    try:
+        return base64.b64encode(LOGO_PATH.read_bytes()).decode()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def logo_html(size: int = 72) -> str:
+    b = logo_b64()
+    if not b:
+        return ""
+    return f'<img src="data:image/png;base64,{b}" width="{size}" height="{size}" style="border-radius:50%;display:block"/>'
+
+
+def ir(pantalla: str):
+    ss["pantalla"] = pantalla
+    for k in ("errores", "resultado", "resultado_cli", "resultado_pf", "planilla_estado", "resultado_msg"):
+        ss.pop(k, None)
+
+
+def poner(clave: str, valor):
+    ss[clave] = valor
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  SUPABASE
+# ══════════════════════════════════════════════════════════════════════
+def sb() -> Client:
+    if "_sb" not in ss:
+        ss["_sb"] = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+    return ss["_sb"]
+
+
+def invalidar():
+    ss["_cache"] = {}
+    ss["_errores_db"] = {}
+
+
+def consulta(nombre: str, col: str | None = None, vals=None) -> pd.DataFrame:
+    vals_t = tuple(int(v) for v in vals if entero(v) is not None) if vals is not None else None
+    clave = (nombre, col, vals_t)
+    cache = ss.setdefault("_cache", {})
+    if clave in cache:
+        return cache[clave]
+    vacio = pd.DataFrame(columns=COLS[nombre])
+    if col is not None and not vals_t:
+        cache[clave] = vacio
+        return vacio
+    try:
+        q = sb().table(nombre).select("*")
+        if col is not None:
+            q = q.in_(col, list(vals_t))
+        datos = q.execute().data or []
+        df = pd.DataFrame(datos).reindex(columns=COLS[nombre]) if datos else vacio
+    except Exception as e:  # noqa: BLE001
+        ss.setdefault("_errores_db", {})[nombre] = str(e)
+        df = vacio
+    cache[clave] = df
+    return df
+
+
+def avisos_db():
+    for tabla, err in ss.get("_errores_db", {}).items():
+        st.warning(
+            f"No se pudo leer la tabla «{tabla}». Revisa que esté expuesta en Data API "
+            f"y que las políticas (RLS) de Supabase permitan leerla. Detalle: {err}"
+        )
+
+
+def mapa_etapas() -> tuple[dict[int, tuple[str, int]], dict[str, int]]:
+    df_e = consulta("etapa")
+    por_id: dict[int, tuple[str, int]] = {}
+    por_nom: dict[str, int] = {}
+    for r in df_e.to_dict("records"):
+        ide = entero(r.get("id_etapa"))
+        nom = limpio(r.get("nombre_etapa"))
+        ord_i = entero(r.get("orden")) or 1
+        if ide is not None and nom:
+            por_id[ide] = (nom, ord_i)
+            por_nom[nom.strip().lower()] = ide
+    if not por_id:
+        for ord_i, nom in ETAPAS_PROYECTO:
+            por_id[ord_i] = (nom, ord_i)
+            por_nom[nom.strip().lower()] = ord_i
+    return por_id, por_nom
+
+
+def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, etapas_id: dict) -> tuple[str, float, pd.DataFrame]:
+    total_etapas = max(len(etapas_id), len(ETAPAS_PROYECTO))
+    if idp is None or pe_df.empty:
+        pct_def = 100.0 if estado_norm == ESTADO_TERMINADO else 0.0
+        et_def = "Despliegue" if estado_norm == ESTADO_TERMINADO else (etapas_id[1][0] if 1 in etapas_id else "Entrevista")
+        return et_def, pct_def, pd.DataFrame(columns=["id_etapa", "etapa", "orden", "fecha_etapa"])
+
+    sub = pe_df[pe_df["id_proyecto"].map(entero) == idp].copy()
+    if sub.empty:
+        pct_def = 100.0 if estado_norm == ESTADO_TERMINADO else 0.0
+        et_def = "Despliegue" if estado_norm == ESTADO_TERMINADO else (etapas_id[1][0] if 1 in etapas_id else "Entrevista")
+        return et_def, pct_def, pd.DataFrame(columns=["id_etapa", "etapa", "orden", "fecha_etapa"])
+
+    filas = []
+    max_ord = 0
+    for r in sub.to_dict("records"):
+        ide = entero(r.get("id_etapa"))
+        nom, ord_i = etapas_id.get(ide, (f"Etapa {ide}", ide or 1))
+        if ord_i > max_ord:
+            max_ord = ord_i
+        filas.append({
+            "id_etapa": ide,
+            "etapa": nom,
+            "orden": ord_i,
+            "fecha_etapa": limpio(r.get("fecha_etapa")),
+        })
+    hist = pd.DataFrame(filas).sort_values(["orden", "fecha_etapa"], ascending=[True, True], na_position="last")
+    ultima = hist.iloc[-1]
+    avance_calc = 100.0 if estado_norm == ESTADO_TERMINADO else float(min(100.0, (max_ord / total_etapas) * 100.0))
+    return str(ultima["etapa"]), avance_calc, hist
+
+
+def sincronizar_estado_por_etapas(idp: int, orden_max: int):
+    """Mantiene coherente estado_proyecto con las etapas completadas."""
+    try:
+        if orden_max >= len(ETAPAS_PROYECTO):
+            sb().table("proyecto").update({
+                "estado_proyecto": ESTADO_TERMINADO,
+                "fecha_termino_real": date.today().isoformat(),
+            }).eq("id_proyecto", idp).execute()
+        elif orden_max >= 1:
+            p_cur = sb().table("proyecto").select("estado_proyecto").eq("id_proyecto", idp).execute().data or []
+            est_actual = norm_estado(p_cur[0].get("estado_proyecto")) if p_cur else ESTADO_POR_INICIAR
+            if est_actual != ESTADO_EN_CURSO:
+                sb().table("proyecto").update({
+                    "estado_proyecto": ESTADO_EN_CURSO,
+                    "fecha_termino_real": None,
+                }).eq("id_proyecto", idp).execute()
+        else:
+            sb().table("proyecto").update({
+                "estado_proyecto": ESTADO_POR_INICIAR,
+                "fecha_termino_real": None,
+            }).eq("id_proyecto", idp).execute()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def proyectos_df() -> pd.DataFrame:
+    p = consulta("proyecto").copy()
+    c = consulta("cliente")
+    pe = consulta("proyecto_etapa")
+    etapas_id, _ = mapa_etapas()
+
+    nombres = {}
+    tipos = {}
+    ruts = {}
+    for r in c.to_dict("records"):
+        idc = entero(r["id_cliente"])
+        if idc is None:
+            continue
+        emp = limpio(r.get("nombre_empresa"))
+        nombres[idc] = emp or limpio(r.get("nombre_cliente")) or f"Cliente {idc}"
+        tipos[idc] = "Empresa" if emp else "Particular"
+        ruts[idc] = limpio(r.get("rut")) or ""
+
+    p["id_cliente_i"] = p["id_cliente"].map(entero)
+    p["cliente"] = p["id_cliente_i"].map(nombres).fillna("Proyecto personal")
+    p["rut_cliente"] = p["id_cliente_i"].map(ruts).fillna("")
+    p["tipo_cli"] = p["id_cliente_i"].map(tipos).fillna("Personal")
+
+    estados_norm = []
+    etapas_actuales = []
+    avances = []
+    for r in p.to_dict("records"):
+        idp = entero(r["id_proyecto"])
+        est = norm_estado(r["estado_proyecto"])
+        et_nom, av_et, hist = avance_por_etapa(idp, est, pe, etapas_id)
+        max_ord = int(hist["orden"].max()) if not hist.empty else 0
+        if max_ord >= len(ETAPAS_PROYECTO):
+            est = ESTADO_TERMINADO
+            av_et = 100.0
+        elif max_ord >= 2 and est == ESTADO_POR_INICIAR:
+            est = ESTADO_EN_CURSO
+        estados_norm.append(est)
+        etapas_actuales.append(et_nom)
+        avances.append(av_et)
+
+    p["estado"] = estados_norm
+    p["etapa_actual"] = etapas_actuales
+    p["avance"] = avances
+    p["presupuesto_n"] = pd.to_numeric(p["presupuesto"], errors="coerce").fillna(0)
+    return p
+
+
+def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
+    _, ultimo_dia = calendar.monthrange(anio, mes)
+    mes_ini = date(anio, mes, 1)
+    mes_fin = date(anio, mes, ultimo_dia)
+    filas = []
+
+    tut = consulta("tutoria")
+    th = consulta("tutoria_horario")
+    tut_map = {}
+    for r in tut.to_dict("records"):
+        idt = entero(r.get("id_tutoria"))
+        if idt is not None:
+            ti = pd.to_datetime(r.get("fecha_inicio"), errors="coerce")
+            tf = pd.to_datetime(r.get("fecha_fin"), errors="coerce")
+            tut_map[idt] = (
+                limpio(r.get("nombre")) or f"Tutoría #{idt}",
+                ti.date() if not pd.isna(ti) else mes_ini,
+                tf.date() if not pd.isna(tf) else mes_fin,
+            )
+
+    for h in th.to_dict("records"):
+        idt = entero(h.get("id_tutoria"))
+        if idt not in tut_map:
+            continue
+        nom_tut, t_ini, t_fin = tut_map[idt]
+        ds = entero(h.get("dia_semana"))
+        if ds is None:
+            continue
+        wd = dia_a_weekday(ds)
+        cur = max(mes_ini, t_ini)
+        fin = min(mes_fin, t_fin)
+        while cur <= fin:
+            if cur.weekday() == wd:
+                filas.append({
+                    "fecha": pd.Timestamp(cur),
+                    "hora_inicio": hora_txt(h.get("hora_inicio")),
+                    "hora_fin": hora_txt(h.get("hora_fin")),
+                    "titulo": f"Tutoría: {nom_tut}",
+                    "categoria": "Tutoría",
+                    "detalle": "Horario recurrente",
+                })
+            cur += timedelta(days=1)
+
+    blq = consulta("bloqueo_horario")
+    for b in blq.to_dict("records"):
+        bi = pd.to_datetime(b.get("fecha_inicio"), errors="coerce")
+        bf = pd.to_datetime(b.get("fecha_fin"), errors="coerce")
+        if pd.isna(bi):
+            continue
+        d_ini = bi.date()
+        d_fin = bf.date() if not pd.isna(bf) else d_ini
+        cur = max(mes_ini, d_ini)
+        fin = min(mes_fin, d_fin)
+        tipo_b = limpio(b.get("tipo")) or "Bloqueo"
+        mot_b = limpio(b.get("motivo")) or ""
+        while cur <= fin:
+            filas.append({
+                "fecha": pd.Timestamp(cur),
+                "hora_inicio": hora_txt(b.get("hora_inicio")),
+                "hora_fin": hora_txt(b.get("hora_fin")),
+                "titulo": f"{tipo_b}: {mot_b}" if mot_b else tipo_b,
+                "categoria": "Bloqueo",
+                "detalle": mot_b or tipo_b,
+            })
+            cur += timedelta(days=1)
+
+    proy = consulta("proyecto")
+    for p in proy.to_dict("records"):
+        nom_p = limpio(p.get("nombre_proyecto")) or "Proyecto"
+        fi = pd.to_datetime(p.get("fecha_inicio"), errors="coerce")
+        if not pd.isna(fi) and mes_ini <= fi.date() <= mes_fin:
+            filas.append({
+                "fecha": pd.Timestamp(fi.date()),
+                "hora_inicio": "09:00",
+                "hora_fin": "",
+                "titulo": f"Inicio: {nom_p}",
+                "categoria": "Proyecto",
+                "detalle": "Fecha de inicio",
+            })
+        ft = pd.to_datetime(p.get("fecha_termino_estimada"), errors="coerce")
+        if not pd.isna(ft) and mes_ini <= ft.date() <= mes_fin:
+            filas.append({
+                "fecha": pd.Timestamp(ft.date()),
+                "hora_inicio": "18:00",
+                "hora_fin": "",
+                "titulo": f"Entrega est.: {nom_p}",
+                "categoria": "Entrega",
+                "detalle": "Término estimado",
+            })
+
+    if not filas:
+        return pd.DataFrame(columns=["fecha", "hora_inicio", "hora_fin", "titulo", "categoria", "detalle"])
+    return pd.DataFrame(filas)
+
+# ══════════════════════════════════════════════════════════════════════
+#  ESTILOS
+# ══════════════════════════════════════════════════════════════════════
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+.stApp, .stApp p, .stApp label, .stApp input, .stApp textarea, .stApp li, .stApp button {
+    font-family: 'Inter', sans-serif !important;
+}
+.stApp { background: #fafafd; }
+[data-testid="stHeader"], #MainMenu, footer { display: none !important; }
+[data-testid="stElementContainer"]:has(> style), .element-container:has(> style) { display: none !important; }
+
+.block-container, [data-testid="stMainBlockContainer"] {
+    padding: 32px 32px 24px 32px !important; max-width: 1216px !important;
+}
+[data-testid="stVerticalBlock"] { gap: 20px; }
+[data-testid="stHorizontalBlock"] { gap: 24px; }
+
+[data-testid="stSidebar"] {
+    background: #fff; border-right: 1px solid #e5e7f0;
+    width: 224px !important; min-width: 224px !important; max-width: 224px !important;
+}
+[data-testid="stSidebar"] > div:first-child { width: 224px; }
+[data-testid="stSidebarHeader"], [data-testid="stSidebarCollapseButton"],
+[data-testid="collapsedControl"], [data-testid="stSidebarCollapsedControl"] { display: none !important; }
+[data-testid="stSidebarContent"] { padding: 28px 20px; }
+[data-testid="stSidebarUserContent"] { padding: 0 !important; }
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 6px; }
+[data-testid="stSidebar"] [data-testid="stImage"] { display: flex; justify-content: center; margin-bottom: 14px; }
+.admin-id { display: flex; align-items: center; gap: 8px; padding: 0 10px; margin: 4px 0 18px; font-size: 10px; font-weight: 600; color: #131e3a; }
+[data-testid="stSidebar"] button {
+    justify-content: flex-start !important; gap: 12px; height: 44px; min-height: 44px; width: 100%;
+    padding: 0 12px !important; border: none !important; border-radius: 12px !important; box-shadow: none !important;
+}
+[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] { background: #fff !important; color: #5b6472 !important; }
+[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"]:hover { background: #f3f4f9 !important; color: #20243c !important; }
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: #8ea4c4 !important; color: #131e3a !important; }
+[data-testid="stSidebar"] button p { font-size: 13px !important; font-weight: 500; margin: 0; text-align: left; }
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] p { font-weight: 600; }
+.nota { background: #fafafd; border: 1px solid #e5e7f0; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.nota b { font-size: 12px; font-weight: 600; color: #20243c; }
+.nota span { font-size: 11px; line-height: 1.6; color: #5b6472; }
+
+[data-testid="stMain"] button { height: 44px; min-height: 44px; border-radius: 12px !important; }
+[data-testid="stMain"] button p { font-size: 13px !important; font-weight: 600; margin: 0; }
+[data-testid="stMain"] [data-testid="stBaseButton-secondary"] { background: #fff !important; border: 1px solid #e5e7f0 !important; color: #20243c !important; }
+[data-testid="stMain"] [data-testid="stBaseButton-primary"] { background: #131e3a !important; border: none !important; color: #fff !important; }
+[data-testid="stMain"] [data-testid="stBaseButton-primary"] p { color: #fff !important; }
+[data-testid="stDownloadButton"] button { background: #fff !important; border: 1px solid #e5e7f0 !important; color: #20243c !important; box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+
+[class*="st-key-tabs_"] [data-testid="stHorizontalBlock"] { gap: 8px; justify-content: flex-start; }
+[class*="st-key-tabs_"] [data-testid="stColumn"] { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }
+[class*="st-key-tabs_"] button { height: 36px !important; min-height: 36px !important; border-radius: 999px !important; padding: 0 16px !important; }
+[class*="st-key-tabs_"] [data-testid="stBaseButton-primary"] { background: #131e3a !important; }
+
+.banner { border-radius: 12px; padding: 16px 20px; background: #fff; border: 1px solid #e5e7f0; }
+.banner .t { font-size: 30px; font-weight: 600; color: #20243c; line-height: normal; }
+.banner .d { margin-top: 8px; font-size: 14px; line-height: 1.5; color: #5b6472; }
+.banner-error { background: #fff2f0; border-color: #fff2f0; }
+.banner-error .d { color: #b8211a; }
+.banner-ok { background: #ecfdf3; border-color: #ecfdf3; }
+.banner-ok .d { color: #067647; }
+.titulo { font-size: 30px; font-weight: 600; color: #20243c; line-height: 1.2; }
+.subtitulo { margin-top: 8px; font-size: 14px; line-height: 1.5; color: #5b6472; }
+
+[class*="st-key-panel"] { background: #fff; border: 1px solid #e5e7f0; border-radius: 20px; padding: 24px; box-shadow: 0 4px 20px rgba(41,38,92,.02); }
+.panel-h { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-bottom: 4px; }
+.panel-t { font-size: 20px; font-weight: 600; color: #20243c; }
+.panel-d { margin-top: 6px; font-size: 12px; line-height: 1.5; color: #5b6472; }
+.sec-t { font-size: 20px; font-weight: 600; color: #20243c; }
+.ctx { font-size: 11px; color: #5b6472; }
+.nota-pie { font-size: 11px; line-height: 1.5; color: #5b6472; }
+.divisor { height: 1px; background: #e5e7f0; }
+.sec-title { font-size: 16px; font-weight: 600; color: #20243c; }
+.sec-sub { margin-top: 6px; font-size: 13px; color: #5b6472; }
+.form-head { display: flex; justify-content: space-between; align-items: center; padding-bottom: 8px; border-bottom: 1px solid #e5e7f0; }
+.form-title { font-size: 20px; font-weight: 600; color: #20243c; }
+.form-sub { margin-top: 6px; font-size: 13px; color: #5b6472; }
+.form-req { font-size: 11px; color: #5b6472; }
+.form-hint { font-size: 11px; color: #5b6472; }
+.ayuda { font-size: 11px; color: #5b6472; margin-top: -8px; }
+.msg-error { font-size: 11px; line-height: 1.5; color: #d92d20; margin-top: -12px; }
+.msg-info { font-size: 11px; line-height: 1.5; color: #5b6472; margin-top: -12px; }
+
+[data-testid="stWidgetLabel"] { margin-bottom: -4px; }
+[data-testid="stWidgetLabel"] p { font-size: 13px !important; font-weight: 500; color: #20243c; }
+div[data-baseweb="input"], div[data-baseweb="textarea"], div[data-baseweb="select"] > div {
+    background: #fafafd !important; border: 1px solid #e5e7f0 !important; border-radius: 12px !important;
+    min-height: 48px; box-shadow: none !important;
+}
+div[data-baseweb="input"]:focus-within, div[data-baseweb="textarea"]:focus-within,
+div[data-baseweb="select"] > div:focus-within { border-color: #131e3a !important; }
+div[data-baseweb="base-input"] { background: transparent !important; border: none !important; }
+input, textarea { font-size: 13px !important; color: #20243c !important; }
+input::placeholder, textarea::placeholder { color: #757a90 !important; opacity: 1; }
+div[data-baseweb="select"] div { font-size: 13px; }
+[data-testid="stFileUploader"] section { border: 1.5px dashed #c9d3e6; border-radius: 16px; background: #fafafd; padding: 28px; }
+[data-testid="stFileUploader"] small { font-size: 11px; }
+
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+.kpi { background: #fff; border: 1px solid #e5e7f0; border-radius: 20px; padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+.kpi .l { font-size: 13px; color: #5b6472; }
+.kpi .v { font-size: 36px; font-weight: 600; color: #20243c; line-height: 1.1; }
+.kpi .c { font-size: 11px; line-height: 1.5; color: #5b6472; }
+.kpi.p { background: #405474; border-color: #131e3a; }
+.kpi.p .l, .kpi.p .v { color: #fff; }
+.kpi.p .c { color: #c9d9ee; }
+.chip { display: inline-block; background: #eef2f8; color: #405474; border-radius: 8px; padding: 6px 10px; font-size: 11px; font-weight: 500; }
+.aviso { display: flex; align-items: center; gap: 10px; background: #eef2f8; color: #405474; border-radius: 12px; padding: 12px 16px; font-size: 12px; line-height: 1.5; }
+.badge { display: inline-block; border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.b-curso { background: #e6ebf3; color: #405474; }
+.b-term { background: #e3f4ee; color: #1e896f; }
+.b-ini { background: #eef2f8; color: #5b6472; }
+.b-alta { background: #fff2f0; color: #b8211a; }
+.b-media { background: #fff6e5; color: #a15c00; }
+.b-baja { background: #eef2f8; color: #405474; }
+.b-emp { background: #e6ebf3; color: #405474; }
+.b-alu { background: #e3f4ee; color: #1e896f; }
+.b-per { background: #f3f0ff; color: #5b43b5; }
+
+.lista { width: 100%; }
+.lista .fila { display: grid; align-items: center; gap: 16px; padding: 14px 4px; border-bottom: 1px solid #eef0f6; font-size: 13px; color: #20243c; }
+.lista .cab { padding: 10px 4px; font-size: 11px; font-weight: 600; color: #5b6472; text-transform: uppercase; letter-spacing: .02em; border-bottom: 1px solid #e5e7f0; }
+.lista .fila:last-child { border-bottom: none; }
+.lista .sub { font-size: 11px; color: #5b6472; margin-top: 2px; }
+.lista .nom { font-weight: 600; }
+.cols-proy { grid-template-columns: 2.4fr 1.1fr 1fr .9fr 1.2fr 1fr 1.2fr; }
+.cols-cli { grid-template-columns: .95fr 1.9fr 1fr 2fr 1.5fr .8fr; }
+.barra { height: 8px; border-radius: 4px; background: #ebecf4; overflow: hidden; }
+.barra > i { display: block; height: 100%; border-radius: 4px; background: #405474; }
+.resumen-lista { padding-top: 14px; font-size: 12px; color: #5b6472; }
+
+.donut-wrap { display: flex; align-items: center; gap: 32px; }
+.donut { width: 190px; height: 190px; border-radius: 50%; position: relative; flex: none; }
+.donut > div { position: absolute; inset: 24px; border-radius: 50%; background: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; }
+.donut b { font-size: 34px; font-weight: 600; color: #20243c; line-height: 1; }
+.donut span { font-size: 11px; color: #5b6472; }
+.leyenda { display: flex; flex-direction: column; gap: 22px; }
+.leyenda .it .n { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #5b6472; }
+.leyenda .it .n i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.leyenda .it .v { margin-top: 6px; font-size: 18px; font-weight: 600; color: #20243c; }
+.grp { display: flex; flex-direction: column; gap: 14px; margin-bottom: 20px; }
+.grp .gl { font-size: 12px; color: #5b6472; }
+.brow { display: grid; grid-template-columns: 150px 1fr 126px; gap: 14px; align-items: center; }
+.brow .bl { font-size: 12px; color: #5b6472; }
+.brow .bv { text-align: right; font-size: 13px; font-weight: 600; color: #20243c; }
+.brow .tr { height: 12px; border-radius: 4px; background: #ebecf4; overflow: hidden; }
+.brow .tr > i { display: block; height: 100%; border-radius: 4px; }
+.mini { background: #fafafd; border: 1px solid #e5e7f0; border-radius: 14px; padding: 16px; text-align: center; }
+.mini .l { font-size: 12px; color: #5b6472; }
+.mini .v { margin-top: 6px; font-size: 22px; font-weight: 600; color: #20243c; }
+.grande { font-size: 40px; font-weight: 600; color: #20243c; line-height: 1.1; }
+.tres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+
+/* Ganancias acumuladas centradas (Dashboard) */
+.st-key-panel_ganancias { margin: 12px auto !important; text-align: center; }
+.st-key-panel_ganancias .panel-h { justify-content: center; text-align: center; }
+.st-key-panel_ganancias .nota-pie { text-align: center; }
+
+/* Tarjeta detallada de proyecto + etapas (Foto 3) */
+.proy-card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.proy-code { font-size: 12px; font-weight: 600; color: #5b6472; margin-right: 8px; }
+.proy-title { font-size: 22px; font-weight: 600; color: #20243c; }
+.proy-sub { font-size: 13px; color: #5b6472; margin-top: 6px; }
+.proy-meta { display: grid; grid-template-columns: 1.2fr 1fr 1.1fr 1.6fr; gap: 20px; align-items: end; margin: 14px 0; }
+.proy-meta .ml { font-size: 11px; color: #5b6472; margin-bottom: 4px; }
+.proy-meta .mv { font-size: 14px; font-weight: 600; color: #20243c; }
+.proy-pres-box { background: #f6f7fb; border-radius: 14px; padding: 16px 20px; margin: 10px 0 14px; }
+.proy-pres-box .pl { font-size: 11px; color: #5b6472; }
+.proy-pres-box .pv { font-size: 24px; font-weight: 600; color: #20243c; margin-top: 4px; }
+.etapas-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.etapas-bar b { font-size: 13px; font-weight: 600; color: #20243c; }
+.etapas-bar span { font-size: 12px; color: #5b6472; }
+.etapa-tile { border: 1px solid #e5e7f0; border-radius: 12px; padding: 12px; background: #fff; min-height: 78px; display: flex; flex-direction: column; justify-content: space-between; }
+.etapa-tile.actual { border: 1.5px solid #405474; background: #f4f7fc; }
+.etapa-tile .et-top { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: #20243c; }
+.etapa-tile .et-chk { width: 18px; height: 18px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; flex: none; }
+.etapa-tile .et-chk.done { background: #3b4f73; color: #fff; border: 1px solid #3b4f73; }
+.etapa-tile .et-chk.curr { background: #fff; border: 1.5px solid #20243c; }
+.etapa-tile .et-chk.pend { background: #fff; border: 1px solid #cfd5e2; }
+.etapa-tile .et-sub { font-size: 11px; color: #5b6472; margin-top: 8px; }
+.etapa-tile.actual .et-sub { color: #3b4f73; font-weight: 500; }
+
+.cal { display: grid; grid-template-columns: repeat(7, 1fr); border: 1px solid #e5e7f0; border-radius: 16px; overflow: hidden; background: #fff; }
+.cal .dh { padding: 10px; font-size: 11px; font-weight: 600; color: #5b6472; background: #fafafd; border-bottom: 1px solid #e5e7f0; text-align: center; }
+.cal .dc { min-height: 112px; padding: 8px; border-right: 1px solid #eef0f6; border-bottom: 1px solid #eef0f6; display: flex; flex-direction: column; gap: 4px; }
+.cal .dc:nth-child(7n) { border-right: none; }
+.cal .dc.fuera { background: #fafafd; }
+.cal .dn { font-size: 12px; font-weight: 600; color: #20243c; }
+.cal .dc.fuera .dn { color: #b3b8c8; }
+.cal .dc.hoy .dn { background: #131e3a; color: #fff; border-radius: 999px; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; }
+.ev { font-size: 10px; line-height: 1.3; border-radius: 6px; padding: 3px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-prog { background: #e6ebf3; color: #405474; }
+.ev-real { background: #e3f4ee; color: #1e896f; }
+.ev-canc { background: #fff2f0; color: #b8211a; }
+.ev-mas { font-size: 10px; color: #5b6472; }
+.mes-t { font-size: 20px; font-weight: 600; color: #20243c; text-align: center; padding-top: 8px; }
+
+.pie { padding-top: 12px; font-size: 11px; color: #5b6472; }
+.pie span { margin-right: 28px; }
+
+.auth-bg .stApp, .stApp:has(.auth-marca) { background: #f7f8fc; }
+.auth-head { display: flex; justify-content: space-between; align-items: center; height: 96px; }
+.auth-head .marca { display: flex; align-items: center; gap: 10px; }
+.auth-head .marca-t { font-size: 25px; font-weight: 700; color: #20243c; }
+.auth-head .sep { width: 1px; height: 22px; background: #e5e7f0; }
+.auth-head .marca-s { font-size: 13px; color: #5b6472; }
+.auth-head .ayuda-h { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: #5b6472; margin: 0; }
+.st-key-card_elige, .st-key-card_login {
+    background: #131e3a; border: 1px solid #e5e7f0; border-radius: 24px; padding: 40px !important;
+    box-shadow: 0 16px 48px rgba(41,38,92,.04); margin: 24px auto 0;
+}
+.st-key-card_elige { max-width: 820px; }
+.st-key-card_login { max-width: 480px; }
+.st-key-card_login [data-testid="stVerticalBlock"], .st-key-card_elige > div > [data-testid="stVerticalBlock"] { gap: 24px; }
+.bienv { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.pill { background: #131e3a; border: 1px solid #405474; color: #fff; border-radius: 100px; padding: 6px 12px; font-size: 11px; font-weight: 600; letter-spacing: .04em; }
+.bienv h1 { font-size: 34px; font-weight: 400; color: #f2d900; line-height: 1.25; margin: 0; padding: 0; }
+.bienv p { font-size: 15px; color: #c9d9ee; line-height: 1.5; margin: 0; }
+.pres { display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center; }
+.pres .tile { width: 56px; height: 56px; border-radius: 16px; background: #f0efff; display: flex; align-items: center; justify-content: center; color: #131e3a; }
+.pres .eb { font-size: 11px; font-weight: 600; color: #fff; letter-spacing: .06em; }
+.pres h2 { font-size: 28px; font-weight: 400; color: #f2d900; line-height: 1.2; margin: 0; padding: 0; }
+.pres p { font-size: 14px; color: #fff; line-height: 1.55; margin: 0; max-width: 380px; }
+.st-key-perfil_cliente, .st-key-perfil_admin { border-radius: 16px; padding: 28px !important; }
+.st-key-perfil_cliente { background: #fff; border: 1px solid #8ea4c4; }
+.st-key-perfil_admin { background: #fafafd; border: 1px solid #dce7fa; }
+.st-key-perfil_cliente [data-testid="stVerticalBlock"], .st-key-perfil_admin [data-testid="stVerticalBlock"] { gap: 24px; }
+.pf .tile { width: 48px; height: 48px; border-radius: 12px; background: #131e3a; color: #fff; display: flex; align-items: center; justify-content: center; }
+.pf h3 { font-size: 22px; font-weight: 600; color: #20243c; margin: 16px 0 10px; padding: 0; }
+.pf p { font-size: 14px; line-height: 1.6; color: #131e3a; margin: 0; min-height: 45px; }
+.st-key-btn_cliente [data-testid^="stBaseButton"] { background: #f2d900 !important; border: 1px solid #f2d900 !important; color: #131e3a !important; justify-content: space-between !important; height: 48px; }
+.st-key-btn_admin [data-testid^="stBaseButton"] { background: #131e3a !important; border: 1px solid #dce7fa !important; color: #f2d900 !important; justify-content: space-between !important; height: 48px; }
+.st-key-btn_cliente button p { color: #131e3a !important; }
+.st-key-btn_admin button p { color: #f2d900 !important; }
+.st-key-card_login [data-testid="stForm"] { border: none !important; padding: 0 !important; background: transparent !important; }
+.st-key-card_login [data-testid="stWidgetLabel"] p { color: #f2d900 !important; font-weight: 600; }
+.st-key-card_login input { height: 52px; }
+.st-key-card_login [data-testid="stBaseButton-primaryFormSubmit"] { background: #fff !important; color: #131e3a !important; height: 52px; min-height: 52px; width: 100%; border-radius: 12px !important; border: none !important; }
+.st-key-card_login [data-testid="stBaseButton-primaryFormSubmit"] p { color: #131e3a !important; font-size: 14px !important; font-weight: 600; }
+.st-key-card_login [data-testid="stBaseButton-secondary"] { background: transparent !important; border: none !important; color: #c9d9ee !important; box-shadow: none; }
+.st-key-card_login [data-testid="stBaseButton-secondary"] p { color: #c9d9ee !important; font-size: 13px !important; font-weight: 500; }
+.err-login { display: flex; align-items: center; gap: 10px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 12px; padding: 12px 14px; color: #dc2626; font-size: 13px; font-weight: 500; line-height: 1.5; }
+.aviso-acceso { display: flex; align-items: center; justify-content: center; gap: 8px; padding-top: 20px; border-top: 1px solid #405474; font-size: 11px; color: #c9d9ee; }
+.trust { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 20px; font-size: 12px; color: #5b6472; }
+.pie-auth { display: flex; justify-content: center; gap: 24px; padding: 28px 0 8px; font-size: 12px; color: #5b6472; }
+
+.cli-head { display: flex; align-items: center; gap: 10px; }
+.cli-head .marca-t { font-size: 20px; font-weight: 700; color: #20243c; }
+
+@media (max-width: 900px) {
+    .kpis { grid-template-columns: repeat(2, 1fr); }
+    .tres { grid-template-columns: 1fr; }
+    .proy-meta { grid-template-columns: 1fr 1fr; }
+    .donut-wrap { flex-direction: column; align-items: flex-start; }
+    .lista .cab { display: none; }
+    .lista .fila { grid-template-columns: 1fr; gap: 6px; }
+}
+@media (max-width: 600px) {
+    .kpis { grid-template-columns: 1fr; }
+    .proy-meta { grid-template-columns: 1fr; }
+    .block-container, [data-testid="stMainBlockContainer"] { padding: 18px 16px 20px 16px !important; }
+    .st-key-card_elige, .st-key-card_login { padding: 24px !important; }
+}
+</style>
+"""
+
+
+def css_errores(errores: dict) -> str:
+    if not errores:
+        return ""
+    sel = []
+    for k in errores:
+        sel += [
+            f'.st-key-{k} [data-baseweb="input"]',
+            f'.st-key-{k} [data-baseweb="textarea"]',
+            f'.st-key-{k} [data-baseweb="select"] > div',
+        ]
+    return "<style>" + ",".join(sel) + "{border-color:#b8211a !important;}</style>"
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  COMPONENTES REUTILIZABLES
+# ══════════════════════════════════════════════════════════════════════
+def badge_estado(estado: str) -> str:
+    etiqueta = ETIQUETA_ESTADO.get(estado, estado)
+    clase = {ESTADO_EN_CURSO: "b-curso", ESTADO_TERMINADO: "b-term"}.get(estado, "b-ini")
+    return f'<span class="badge {clase}">● {esc(etiqueta)}</span>'
+
+
+def badge_prioridad(p) -> str:
+    p = limpio(p)
+    if not p:
+        return '<span class="ctx">—</span>'
+    clase = {"alta": "b-alta", "media": "b-media"}.get(str(p).strip().lower(), "b-baja")
+    return f'<span class="badge {clase}">{esc(p)}</span>'
+
+
+def badge_tipo_cliente(t: str) -> str:
+    clase = {"Empresa": "b-emp", "Particular": "b-alu"}.get(t, "b-per")
+    return f'<span class="badge {clase}">{esc(t)}</span>'
+
+
+def encabezado(titulo: str, desc: str):
+    md(f'<div><div class="titulo">{esc(titulo)}</div><div class="subtitulo">{esc(desc)}</div></div>')
+
+
+def banner(titulo: str, texto: str | None = None, tipo: str = "base"):
+    clase = {"error": "banner-error", "ok": "banner-ok"}.get(tipo, "")
+    d = f'<div class="d">{esc(texto)}</div>' if texto else ""
+    md(f'<div class="banner {clase}"><div class="t">{esc(titulo)}</div>{d}</div>')
+
+
+def panel_cab(titulo: str, desc: str | None = None, derecha: str = ""):
+    d = f'<div class="panel-d">{desc}</div>' if desc else ""
+    md(f'<div class="panel-h"><div><div class="panel-t">{esc(titulo)}</div>{d}</div>{derecha}</div>')
+
+
+def kpi(label: str, valor: str, ctx: str = "", primario: bool = False) -> str:
+    return (
+        f'<div class="kpi{" p" if primario else ""}"><div class="l">{esc(label)}</div>'
+        f'<div class="v">{esc(valor)}</div><div class="c">{esc(ctx)}</div></div>'
+    )
+
+
+def donut(segmentos, centro: str, sub: str):
+    total = sum(v for _, v, _ in segmentos)
+    if total <= 0:
+        fondo = "#ebecf4"
+    else:
+        acum, partes = 0.0, []
+        for _, v, color in segmentos:
+            ini = acum / total * 100
+            acum += v
+            partes.append(f"{color} {ini:.2f}% {acum / total * 100:.2f}%")
+        fondo = f"conic-gradient({', '.join(partes)})"
+    ley = ""
+    for etiqueta, v, color in segmentos:
+        p = (v / total * 100) if total else 0
+        ley += (
+            f'<div class="it"><div class="n"><i style="background:{color}"></i>{esc(etiqueta)}</div>'
+            f'<div class="v">{int(v)} · {pct(p)} %</div></div>'
+        )
+    md(
+        f'<div class="donut-wrap"><div class="donut" style="background:{fondo}">'
+        f'<div><b>{esc(centro)}</b><span>{esc(sub)}</span></div></div>'
+        f'<div class="leyenda">{ley}</div></div>'
+    )
+
+
+def barras(titulo_grupo: str, filas, total: float) -> str:
+    out = f'<div class="grp"><div class="gl">{esc(titulo_grupo)}</div>'
+    for etiqueta, v, color in filas:
+        w = (v / total * 100) if total else 0
+        out += (
+            f'<div class="brow"><div class="bl">{esc(etiqueta)}</div>'
+            f'<div class="tr"><i style="width:{w:.2f}%;background:{color}"></i></div>'
+            f'<div class="bv">{clp(v)}</div></div>'
+        )
+    return out + "</div>"
+
+
+def tabs(clave: str, opciones: list[str], etiquetas: dict | None = None):
+    ss.setdefault(clave, opciones[0])
+    with st.container(key=f"tabs_{clave}"):
+        cols = st.columns(len(opciones))
+        for col, o in zip(cols, opciones):
+            with col:
+                st.button(
+                    (etiquetas or {}).get(o, o),
+                    key=f"{clave}_{o}",
+                    type="primary" if ss[clave] == o else "secondary",
+                    on_click=poner,
+                    args=(clave, o),
+                )
+    return ss[clave]
+
+
+def pie_admin():
+    md('<div class="pie"><span>Privacidad</span><span>Términos de uso</span><span>Español · ES</span></div>')
+
+
+def mensaje_error(clave: str):
+    m = ss.get("errores", {}).get(clave)
+    if m:
+        md(f'<div class="msg-error">{esc(m)}</div>')
+
+
+def selectbox_op(label, clave, opciones, placeholder, formato=None, disabled=False):
+    st.selectbox(
+        label, options=list(opciones), key=clave, index=None,
+        placeholder=placeholder, format_func=formato or str, disabled=disabled,
+    )
+    mensaje_error(clave)
+
+
+def valida_correo(s: str) -> bool:
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", (s or "").strip()))
+
+
+def valida_telefono(s: str) -> bool:
+    d = re.sub(r"\D", "", s or "")
+    return 8 <= len(d) <= 12
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  SESIÓN
+# ══════════════════════════════════════════════════════════════════════
+def resolver_correo_admin(identificador: str) -> tuple[str | None, dict]:
+    txt = (identificador or "").strip()
+    if "@" in txt:
+        mail = txt.lower()
+    else:
+        rut_norm = norm_rut(txt)
+        rut_cmp = limpia_rut_cmp(txt)
+        mail = None
+        try:
+            adm_rows = sb().table("administrador").select("*").execute().data or []
+            for r in adm_rows:
+                r_rut = limpia_rut_cmp(r.get("rut"))
+                if r_rut and r_rut == rut_cmp:
+                    mail = (r.get("correo") or "").strip().lower()
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        if not mail:
+            return None, {"rut": rut_norm}
+    return mail, {"correo": mail}
+
+
+def login_admin(identificador: str, clave: str) -> bool:
+    correo, extra = resolver_correo_admin(identificador)
+    if not correo:
+        return False
+    try:
+        res = sb().auth.sign_in_with_password({"email": correo, "password": clave})
+        uid = res.user.id
+        adm = sb().table("administrador").select("*").eq("auth_user_id", uid).execute().data
+        if adm:
+            info_adm = adm[0]
+            ss["rol"], ss["usuario"] = "admin", {
+                "id_admin": info_adm.get("id_admin"),
+                "auth_user_id": uid,
+                "rut": info_adm.get("rut") or extra.get("rut") or "",
+                "nombre": info_adm.get("nombre") or "Administrador",
+                "correo": info_adm.get("correo") or correo,
+                "telefono": info_adm.get("telefono") or "",
+            }
+            return True
+        sb().auth.sign_out()
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def login_cliente(rut_txt: str) -> bool:
+    """Inicia sesión de cliente exigiendo RUT con puntos y guion."""
+    txt_a = (rut_txt or "").strip()
+    if not tiene_puntos_y_guion(txt_a) or not valida_rut(txt_a):
+        return False
+    rut_cmp = limpia_rut_cmp(txt_a)
+    try:
+        filas = sb().table("cliente").select("*").execute().data or []
+    except Exception:  # noqa: BLE001
+        return False
+    for f in filas:
+        if limpia_rut_cmp(f.get("rut")) == rut_cmp:
+            ss["rol"], ss["usuario"] = "cliente", f
+            return True
+    return False
+
+
+def cerrar_sesion():
+    try:
+        sb().auth.sign_out()
+    except Exception:  # noqa: BLE001
+        pass
+    for k in list(ss.keys()):
+        del ss[k]
+    ss["pantalla"] = "inicio"
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ACCESO
+# ══════════════════════════════════════════════════════════════════════
+def cabecera_auth():
+    md(
+        f'<div class="auth-head auth-marca"><div class="marca">{logo_html(72)}'
+        f'<span class="marca-t">Analitica Soluciones</span><span class="sep"></span>'
+        f'<span class="marca-s">Portal de acceso</span></div>'
+        f'<div class="ayuda-h">{svg("help", 18)}¿Necesitas ayuda?</div></div>'
+    )
+
+
+def pie_auth(con_pie: bool = True):
+    md(f'<div class="trust">{svg("shield", 15)}Un solo portal. El acceso que necesitas.</div>')
+    if con_pie:
+        md('<div class="pie-auth"><span>Privacidad</span><span>Términos de uso</span><span>Español · ES</span></div>')
+
+
+def pg_inicio():
+    cabecera_auth()
+    with st.container(key="card_elige"):
+        md(
+            '<div class="bienv"><span class="pill">TE DAMOS LA BIENVENIDA</span>'
+            '<h1>¿Eres cliente o administrador?</h1>'
+            '<p>Elige tu perfil para continuar a tu espacio.</p></div>'
+        )
+        c1, c2 = st.columns(2, gap="medium")
+        with c1:
+            with st.container(key="perfil_cliente"):
+                md(
+                    f'<div class="pf"><div class="tile">{svg("user", 24, "#fff")}</div>'
+                    '<h3>Soy cliente</h3>'
+                    '<p>Acceda a su espacio personal para consultar sus proyectos y avances.</p></div>'
+                )
+                with st.container(key="btn_cliente"):
+                    st.button("Acceder como cliente", icon=":material/arrow_forward:",
+                              use_container_width=True, on_click=ir, args=("login_cliente",))
+        with c2:
+            with st.container(key="perfil_admin"):
+                md(
+                    f'<div class="pf"><div class="tile">{svg("shield", 24, "#fff")}</div>'
+                    '<h3>Soy administrador</h3>'
+                    '<p>Administra clientes, proyectos, etapas y horarios desde un solo lugar.</p></div>'
+                )
+                with st.container(key="btn_admin"):
+                    st.button("Acceder como administrador", icon=":material/arrow_forward:",
+                              use_container_width=True, on_click=ir, args=("login_admin",))
+    pie_auth()
+
+
+def pg_login(rol: str):
+    es_admin = rol == "admin"
+    cabecera_auth()
+    error = ss.get("login_error") == rol
+    if error:
+        st.markdown(css_errores({"li_correo": 1, "li_clave": 1}), unsafe_allow_html=True)
+
+    with st.container(key="card_login"):
+        if es_admin:
+            md(
+                f'<div class="pres"><div class="tile">{svg("shield", 26)}</div>'
+                '<span class="eb">ACCESO DE ADMINISTRADOR</span><h2>Gestiona tu portal</h2>'
+                '<p>Introduce tu RUT y contraseña para acceder al panel de administración.</p></div>'
+            )
+        else:
+            md(
+                f'<div class="pres"><div class="tile">{svg("user", 26)}</div>'
+                '<span class="eb">ACCESO DE CLIENTE</span><h2>Tu espacio te espera</h2>'
+                '<p>Ingresa tu RUT con puntos y guion (ej: 12.345.678-9) para consultar tus proyectos y avances.</p></div>'
+            )
+        dos_p = ":" if error else ""
+        with st.form(f"form_login_{rol}"):
+            if es_admin:
+                ident = st.text_input(
+                    f"RUT{dos_p}", key="li_correo",
+                    placeholder="Ej: 12.345.678-9",
+                )
+                clave = st.text_input(
+                    f"Contraseña{dos_p}", key="li_clave", type="password",
+                    placeholder="Introduce tu contraseña",
+                )
+            else:
+                ident = st.text_input(
+                    f"RUT (con puntos y guion){dos_p}", key="li_correo",
+                    placeholder="Ej: 12.345.678-9",
+                )
+                clave = ""
+            if error:
+                texto = (
+                    "RUT o contraseña inválidos. Revise sus credenciales."
+                    if es_admin else
+                    "Debe ingresar un RUT válido con puntos y guion (ej: 12.345.678-9) registrado en el sistema."
+                )
+                md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto)}</span></div>')
+            enviar = st.form_submit_button("Acceder a mi espacio", type="primary",
+                                           icon=":material/arrow_forward:", use_container_width=True)
+        st.button("Volver al inicio", icon=":material/arrow_back:", on_click=ir, args=("inicio",),
+                  key="volver_inicio", use_container_width=True)
+        if es_admin:
+            md(f'<div class="aviso-acceso">{svg("lock", 14)}Acceso exclusivo para personal autorizado.</div>')
+
+    if enviar:
+        ok = login_admin(ident or "", clave or "") if es_admin else login_cliente(ident or "")
+        if ok:
+            ss["login_error"] = None
+            ss["pantalla"] = "dashboard" if es_admin else "cliente_inicio"
+            invalidar()
+        else:
+            ss["login_error"] = rol
+        st.rerun()
+    pie_auth(con_pie=es_admin)
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · barra lateral
+# ══════════════════════════════════════════════════════════════════════
+def sidebar_admin():
+    with st.sidebar:
+        if LOGO_PATH.exists():
+            st.image(str(LOGO_PATH), width=112)
+        md(f'<div class="admin-id">{svg("shield", 14, NAVY)}<span>ADMINISTRACIÓN</span></div>')
+        for pid, nombre, icono in NAV_ADMIN:
+            st.button(
+                nombre, key=f"nav_{pid}", icon=icono, use_container_width=True,
+                type="primary" if ss["pantalla"] == pid else "secondary",
+                on_click=ir, args=(pid,),
+            )
+        md('<div style="height:max(18px, calc(100vh - 960px))"></div>')
+        md(
+            f'<div class="nota">{svg("spark", 18, "#20243c")}<b>Todo bajo control</b>'
+            '<span>Tus clientes, tus proyectos y su avance en un solo lugar.</span></div>'
+        )
+        st.button("Cerrar sesión", key="nav_logout", icon=":material/logout:",
+                  use_container_width=True, on_click=cerrar_sesion)
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · listas HTML
+# ══════════════════════════════════════════════════════════════════════
+def lista_proyectos(df: pd.DataFrame):
+    if df.empty:
+        md('<div class="ctx" style="padding:24px 0;text-align:center">No hay proyectos para mostrar.</div>')
+        return
+    filas = (
+        '<div class="lista"><div class="fila cab cols-proy"><div>Proyecto</div><div>Tipo</div>'
+        '<div>Estado</div><div>Prioridad</div><div>Fechas</div><div>Presupuesto</div><div>Avance</div></div>'
+    )
+    for r in df.to_dict("records"):
+        av = float(r["avance"])
+        et_txt = limpio(r.get("etapa_actual"))
+        sub_proy = esc(r["cliente"]) + (f" · {esc(et_txt)}" if et_txt else "")
+        filas += (
+            f'<div class="fila cols-proy"><div><div class="nom">{esc(r["nombre_proyecto"])}</div>'
+            f'<div class="sub">{sub_proy}</div></div>'
+            f'<div>{esc(limpio(r["tipo_proyecto"]) or "—")}</div>'
+            f'<div>{badge_estado(r["estado"])}</div><div>{badge_prioridad(r["prioridad_proyecto"])}</div>'
+            f'<div><div>{fecha_txt(r["fecha_inicio"])}</div><div class="sub">Término est. {fecha_txt(r["fecha_termino_estimada"])}</div></div>'
+            f'<div>{clp(r["presupuesto_n"]) if r["presupuesto_n"] else "—"}</div>'
+            f'<div><div class="barra"><i style="width:{av:.0f}%"></i></div><div class="sub">{av:.0f} %</div></div></div>'
+        )
+    filas += "</div>"
+    md(filas)
+    total = df["presupuesto_n"].sum()
+    md(f'<div class="resumen-lista">{len(df)} proyectos · Presupuesto total {clp(total)}</div>')
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Dashboard
+# ══════════════════════════════════════════════════════════════════════
+def pg_dashboard():
+    p = proyectos_df()
+    c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
+    with c1:
+        encabezado("Dashboard", "Resumen general de tus proyectos, clientes y presupuesto.")
+    with c2:
+        st.button("Registrar proyecto", icon=":material/add:", type="primary",
+                  use_container_width=True, on_click=ir, args=("registrar",))
+
+    n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
+    avance_prom = float(p["avance"].mean()) if len(p) else 0.0
+    md(
+        '<div class="kpis">'
+        + kpi("Total de proyectos", str(len(p)), f"Avance promedio: {avance_prom:.0f} %", True)
+        + kpi("En curso", str(n[ESTADO_EN_CURSO]), "Proyectos con trabajo activo")
+        + kpi("Terminados", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
+        + kpi("Por iniciar", str(n[ESTADO_POR_INICIAR]), "Esperan su fecha de inicio")
+        + "</div>"
+    )
+
+    term = p[p["estado"] == ESTADO_TERMINADO]
+    total_term = term["presupuesto_n"].sum()
+    with st.container(key="panel_ganancias"):
+        panel_cab("Ganancias acumuladas", "Presupuesto de los proyectos terminados.")
+        md(
+            f'<div style="text-align:center">'
+            f'<div class="grande">{clp(total_term)}</div>'
+            f'<div class="ctx" style="margin-top:6px">Total acumulado en {len(term)} proyectos terminados</div>'
+            f'</div>'
+        )
+        por_cli = {t: term.loc[term["tipo_cli"] == t, "presupuesto_n"].sum() for t in ("Empresa", "Particular", "Personal")}
+        md('<div class="tres">' + "".join(
+            f'<div class="mini"><div class="l">{t}</div><div class="v">{clp(v)}</div></div>' for t, v in por_cli.items()
+        ) + "</div>")
+        tipos = (
+            term.groupby(term["tipo_proyecto"].fillna("Sin tipo"))["presupuesto_n"].sum().sort_values(ascending=False)
+            if not term.empty else pd.Series(dtype=float)
+        )
+        md(barras("Presupuesto por tipo de proyecto",
+                  [(k, float(v), C_EN_CURSO) for k, v in tipos.items()], float(total_term)) if len(tipos)
+           else '<div class="ctx" style="text-align:center">Aún no hay proyectos terminados con presupuesto.</div>')
+        md('<div class="nota-pie">El presupuesto no equivale a ingresos. Los cobros y gastos no se registran en esta vista.</div>')
+
+    with st.container(key="panel_lista"):
+        panel_cab("Todos los proyectos", "Filtra el listado según el estado de cada proyecto.")
+        opciones = ["Todos", ESTADO_EN_CURSO, ESTADO_TERMINADO, ESTADO_POR_INICIAR]
+        etiquetas = {"Todos": f"Todos ({len(p)})"} | {e: f"{ETIQUETA_ESTADO[e]} ({n[e]})" for e in ESTADOS_FORM}
+        sel = tabs("dash_tab", opciones, etiquetas)
+        vista = p if sel == "Todos" else p[p["estado"] == sel]
+        lista_proyectos(vista.sort_values("fecha_inicio", ascending=False, na_position="last"))
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Registrar proyecto
+# ══════════════════════════════════════════════════════════════════════
+CAMPOS_REGISTRO = [
+    "f_cliente", "f_nombre", "f_objetivo", "f_tipo", "f_prioridad", "f_frecuencia",
+    "f_origen", "f_impacto", "f_urgencia", "f_factibilidad", "f_estado", "f_etapa_ini",
+    "f_inicio", "f_termino", "f_presupuesto",
+]
+
+
+def limpiar_registro():
+    for k in CAMPOS_REGISTRO:
+        ss.pop(k, None)
+
+
+def cancelar_registro():
+    limpiar_registro()
+    ss["errores"] = {}
+    ss["resultado"] = None
+
+
+def parsear_presupuesto(texto: str):
+    t = (texto or "").strip().replace("$", "").replace(" ", "")
+    if not t:
+        return None, None
+    msg = "Introduce un presupuesto mayor que cero."
+    try:
+        v = float(t.replace(".", "").replace(",", "."))
+    except ValueError:
+        return None, msg
+    return (None, msg) if v <= 0 else (v, None)
+
+
+def registrar_proyecto():
+    s = ss
+    err: dict[str, str] = {}
+    tipo = s.get("f_tipo")
+    if not (s.get("f_nombre") or "").strip():
+        err["f_nombre"] = "Ingresa el nombre del proyecto."
+    if not (s.get("f_objetivo") or "").strip():
+        err["f_objetivo"] = "Describe el objetivo del proyecto."
+    for k in ("f_tipo", "f_prioridad", "f_estado"):
+        if s.get(k) is None:
+            err[k] = "Selecciona una opción."
+    if es_tipo(tipo, "continuidad") and s.get("f_origen") is None:
+        err["f_origen"] = "Selecciona una opción."
+    if s.get("f_inicio") is None:
+        err["f_inicio"] = "Selecciona la fecha de inicio."
+    if s.get("f_inicio") and s.get("f_termino") and s["f_termino"] < s["f_inicio"]:
+        err["f_termino"] = "La fecha de término no puede ser anterior a la fecha de inicio."
+    presupuesto, e_pres = parsear_presupuesto(s.get("f_presupuesto", ""))
+    if e_pres:
+        err["f_presupuesto"] = e_pres
+
+    s["errores"] = err
+    if err:
+        s["resultado"] = None
+        return
+
+    crit_vals = [s.get(k) for k in ("f_frecuencia", "f_impacto", "f_urgencia", "f_factibilidad")]
+    puntaje = sum(x for x in crit_vals if x is not None) if any(x is not None for x in crit_vals) else None
+
+    etapa_sel = s.get("f_etapa_ini") or "Entrevista"
+    orden_sel = next((ord_i for ord_i, nom in ETAPAS_PROYECTO if nom == etapa_sel), 1)
+    estado_final = s["f_estado"]
+    if orden_sel >= len(ETAPAS_PROYECTO):
+        estado_final = ESTADO_TERMINADO
+    elif orden_sel >= 2 and estado_final == ESTADO_POR_INICIAR:
+        estado_final = ESTADO_EN_CURSO
+
+    payload = {
+        "id_cliente": entero(s.get("f_cliente")),
+        "id_proyecto_origen": entero(s.get("f_origen")) if es_tipo(tipo, "continuidad") else None,
+        "nombre_proyecto": s["f_nombre"].strip(),
+        "objetivo": s["f_objetivo"].strip(),
+        "tipo_proyecto": tipo,
+        "prioridad_proyecto": s["f_prioridad"],
+        "frecuencia": s.get("f_frecuencia"),
+        "impacto": s.get("f_impacto"),
+        "urgencia": s.get("f_urgencia"),
+        "factibilidad": s.get("f_factibilidad"),
+        "puntaje_prioridad": puntaje,
+        "estado_proyecto": estado_final,
+        "fecha_inicio": s["f_inicio"].isoformat(),
+        "fecha_termino_estimada": s["f_termino"].isoformat() if s.get("f_termino") else None,
+        "fecha_termino_real": date.today().isoformat() if estado_final == ESTADO_TERMINADO else None,
+        "presupuesto": presupuesto,
+    }
+    try:
+        res_ins = sb().table("proyecto").insert(payload).execute()
+        nuevo_id_proy = entero((res_ins.data or [{}])[0].get("id_proyecto"))
+        if nuevo_id_proy is not None:
+            _, por_nom = mapa_etapas()
+            filas_et = []
+            for ord_i, nom_et in ETAPAS_PROYECTO:
+                if ord_i <= orden_sel:
+                    ide = por_nom.get(nom_et.lower()) or ord_i
+                    filas_et.append({
+                        "id_proyecto": nuevo_id_proy,
+                        "id_etapa": ide,
+                        "fecha_etapa": s["f_inicio"].isoformat(),
+                    })
+            if filas_et:
+                try:
+                    sb().table("proyecto_etapa").insert(filas_et).execute()
+                except Exception:  # noqa: BLE001
+                    pass
+        invalidar()
+        limpiar_registro()
+        s["resultado"] = ("ok", "El proyecto se registró correctamente.")
+    except Exception as e:  # noqa: BLE001
+        s["resultado"] = ("error", f"No se pudo registrar el proyecto: {e}")
+
+
+def pg_registrar():
+    err = ss.setdefault("errores", {})
+    res = ss.get("resultado")
+    st.markdown(css_errores(err), unsafe_allow_html=True)
+
+    if err:
+        banner("Registrar proyecto", "Revisa los campos nuevamente: hay datos incorrectos o campos sin completar.", "error")
+    elif res and res[0] == "ok":
+        banner("Registrar proyecto", res[1], "ok")
+    elif res and res[0] == "error":
+        banner("Registrar proyecto", res[1], "error")
+    else:
+        banner("Registrar proyecto")
+
+    c = consulta("cliente")
+    p = consulta("proyecto")
+    clientes = {}
+    for r in c.to_dict("records"):
+        idc = entero(r["id_cliente"])
+        if idc is not None:
+            nombre = limpio(r.get("nombre_empresa")) or limpio(r.get("nombre_cliente")) or f"Cliente {idc}"
+            rut_str = limpio(r.get("rut"))
+            clientes[idc] = f"{nombre} ({rut_str or idc})"
+    proyectos = {entero(r["id_proyecto"]): limpio(r["nombre_proyecto"]) or "Sin nombre" for r in p.to_dict("records")}
+
+    with st.container(key="panel_registro"):
+        md(
+            '<div class="form-head"><div><div class="form-title">Información del proyecto</div>'
+            '<div class="form-sub">Define los datos generales, los plazos y el presupuesto.</div></div>'
+            '<div class="form-req">* Campos obligatorios</div></div>'
+        )
+        a, b = st.columns([354, 726])
+        with a:
+            selectbox_op("Cliente (opcional para proyectos personales).", "f_cliente", clientes,
+                         "Selecciona un cliente registrado", lambda i: clientes.get(i, str(i)))
+        with b:
+            st.text_input("Nombre del proyecto :gray[*]", key="f_nombre", placeholder="Ingresa el nombre del proyecto")
+            mensaje_error("f_nombre")
+
+        st.text_area("Objetivo del proyecto*", key="f_objetivo", height=88,
+                     placeholder="Describe el propósito del proyecto y el resultado que se espera alcanzar")
+        mensaje_error("f_objetivo")
+
+        tipo_actual = ss.get("f_tipo", "Aplicación web")
+        a, b, c3 = st.columns(3)
+        with a:
+            st.selectbox("Tipo de proyecto :gray[*]", TIPOS_PROYECTO, key="f_tipo", index=0)
+            mensaje_error("f_tipo")
+        with b:
+            selectbox_op("Prioridad del proyecto :gray[*]", "f_prioridad", PRIORIDADES, "Selecciona una opción")
+        with c3:
+            selectbox_op("Frecuencia (opcional)", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+
+        a, b, c3, d = st.columns([288, 248, 248, 248])
+        with a:
+            selectbox_op("Proyecto de origen", "f_origen", proyectos, "Selecciona un proyecto existente",
+                         lambda i: proyectos.get(i, str(i)), disabled=not es_tipo(tipo_actual, "continuidad"))
+            md('<div class="msg-info">Solo para proyectos de tipo Continuidad.</div>')
+        with b:
+            selectbox_op("Impacto (opcional)", "f_impacto", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+        with c3:
+            selectbox_op("Urgencia (opcional)", "f_urgencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+        with d:
+            selectbox_op("Factibilidad (opcional)", "f_factibilidad", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+
+        md('<div class="ayuda">Evalúa cada criterio del 1 al 5, donde 1 representa el nivel más bajo y 5 el más alto. '
+           'El puntaje de prioridad se calculará automáticamente.</div>')
+        crit = [ss.get(k) for k in ("f_frecuencia", "f_impacto", "f_urgencia", "f_factibilidad")]
+        if all(x is not None for x in crit):
+            md(f'<div class="aviso">{svg("info", 18)}Puntaje de prioridad estimado: <b>{sum(crit)}</b> de 20.</div>')
+
+        e1, e2 = st.columns(2)
+        with e1:
+            selectbox_op(
+                "Estado del proyecto *", "f_estado", ESTADOS_FORM, "Selecciona el estado del proyecto",
+                formato=lambda x: ETIQUETA_ESTADO.get(x, str(x)),
+            )
+        with e2:
+            st.selectbox(
+                "Etapa inicial", [x[1] for x in ETAPAS_PROYECTO], index=0, key="f_etapa_ini",
+            )
+
+        md('<div class="divisor"></div>')
+        md('<div><div class="sec-title">Planificación y presupuesto</div>'
+           '<div class="sec-sub">Establece el período de trabajo y el importe previsto.</div></div>')
+        a, b = st.columns(2)
+        with a:
+            st.date_input("Fecha de inicio :gray[*]", key="f_inicio", value=date.today(), format="DD/MM/YYYY")
+            mensaje_error("f_inicio")
+        with b:
+            st.date_input("Fecha de término estimada (opcional)", key="f_termino", value=None, format="DD/MM/YYYY")
+            mensaje_error("f_termino")
+        md('<div class="ayuda">La fecha de término debe ser igual o posterior a la fecha de inicio.</div>')
+        a, _ = st.columns(2)
+        with a:
+            st.text_input("Presupuesto (opcional)", key="f_presupuesto")
+            mensaje_error("f_presupuesto")
+
+        md('<div class="divisor"></div>')
+        h, b1, b2 = st.columns([7.4, 0.95, 1.8], vertical_alignment="center")
+        with h:
+            md('<div class="form-hint">Revisa la información antes de registrar el proyecto.</div>')
+        with b1:
+            st.button("Cancelar", key="btn_cancelar", use_container_width=True, on_click=cancelar_registro)
+        with b2:
+            st.button("Registrar proyecto", key="btn_registrar", type="primary", icon=":material/add:",
+                      use_container_width=True, on_click=registrar_proyecto)
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Cargar planillas
+# ══════════════════════════════════════════════════════════════════════
+PLANILLAS = {
+    "Clientes": {
+        "tabla": "cliente",
+        "obligatorias": ["rut", "nombre_cliente", "correo_cliente"],
+        "opcionales": ["nombre_empresa", "telefono_cliente", "region_cliente", "comuna_cliente"],
+        "fechas": [], "enteros": [], "numericos": [],
+    },
+    "Proyectos": {
+        "tabla": "proyecto",
+        "obligatorias": ["nombre_proyecto", "objetivo", "tipo_proyecto", "prioridad_proyecto", "estado_proyecto", "fecha_inicio"],
+        "opcionales": ["id_cliente", "id_proyecto_origen", "frecuencia", "impacto",
+                       "urgencia", "factibilidad", "fecha_termino_estimada", "presupuesto"],
+        "fechas": ["fecha_inicio", "fecha_termino_estimada"],
+        "enteros": ["id_cliente", "id_proyecto_origen", "frecuencia", "impacto", "urgencia", "factibilidad"],
+        "numericos": ["presupuesto"],
+    },
+}
+
+CLIENTES_DEMO_5 = [
+    {
+        "rut": "18.452.910-3",
+        "nombre_cliente": "Camila Rojas Munizaga",
+        "correo_cliente": "camila.rojas@nortesur.cl",
+        "nombre_empresa": "Consultora NorteSur SpA",
+        "telefono_cliente": "+56 9 8412 3301",
+        "region_cliente": "Coquimbo",
+        "comuna_cliente": "La Serena",
+    },
+    {
+        "rut": "15.903.421-8",
+        "nombre_cliente": "Matías Contreras Vega",
+        "correo_cliente": "mcontreras@agroelqui.cl",
+        "nombre_empresa": "AgroExport Elqui Ltda.",
+        "telefono_cliente": "+56 9 7734 1190",
+        "region_cliente": "Coquimbo",
+        "comuna_cliente": "Ovalle",
+    },
+    {
+        "rut": "19.874.205-K",
+        "nombre_cliente": "Valentina Araya Pizarro",
+        "correo_cliente": "valen.araya96@gmail.com",
+        "nombre_empresa": "",
+        "telefono_cliente": "+56 9 6520 8844",
+        "region_cliente": "Coquimbo",
+        "comuna_cliente": "Coquimbo",
+    },
+    {
+        "rut": "16.320.789-1",
+        "nombre_cliente": "Sebastián Herrera Soto",
+        "correo_cliente": "sherrera@solucionespacifico.cl",
+        "nombre_empresa": "Logística Pacífico S.A.",
+        "telefono_cliente": "+56 9 9102 4567",
+        "region_cliente": "Valparaíso",
+        "comuna_cliente": "Viña del Mar",
+    },
+    {
+        "rut": "20.145.632-5",
+        "nombre_cliente": "Fernanda Tapia Olivares",
+        "correo_cliente": "fernanda.tapia.o@gmail.com",
+        "nombre_empresa": "",
+        "telefono_cliente": "+56 9 5389 7712",
+        "region_cliente": "Metropolitana de Santiago",
+        "comuna_cliente": "Providencia",
+    },
+]
+
+
+def plantilla_excel(destino: str) -> bytes:
+    cfg = PLANILLAS[destino]
+    buf = io.BytesIO()
+    pd.DataFrame(columns=cfg["obligatorias"] + cfg["opcionales"]).to_excel(buf, index=False, sheet_name=destino)
+    return buf.getvalue()
+
+
+def plantilla_clientes_demo_excel() -> bytes:
+    buf = io.BytesIO()
+    pd.DataFrame(CLIENTES_DEMO_5).to_excel(buf, index=False, sheet_name="Clientes")
+    return buf.getvalue()
+
+
+def leer_planilla(archivo) -> pd.DataFrame:
+    archivo.seek(0)
+    if archivo.name.lower().endswith(".csv"):
+        return pd.read_csv(archivo, dtype=object)
+    return pd.read_excel(archivo, dtype=object)
+
+
+def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
+    errores: list[str] = []
+    faltan = [c for c in cfg["obligatorias"] if c not in df.columns]
+    if faltan:
+        return [f"Faltan columnas obligatorias: {', '.join(faltan)}."]
+    if df.empty:
+        return ["La planilla no tiene filas con datos."]
+
+    ruts_vistos: set[str] = set()
+    ruts_db = {limpia_rut_cmp(x) for x in consulta("cliente")["rut"] if limpio(x)} if tabla == "cliente" else set()
+
+    for i, fila in df.iterrows():
+        n = i + 2
+        for c in cfg["obligatorias"]:
+            if limpio(fila.get(c)) in (None, ""):
+                errores.append(f"Fila {n}: la columna «{c}» está vacía.")
+        if tabla == "cliente":
+            rut_val = limpio(fila.get("rut"))
+            if rut_val:
+                if not valida_rut(str(rut_val)):
+                    errores.append(f"Fila {n}: el RUT «{rut_val}» no es válido.")
+                else:
+                    rc = limpia_rut_cmp(str(rut_val))
+                    if rc in ruts_vistos:
+                        errores.append(f"Fila {n}: el RUT «{rut_val}» está duplicado en la planilla.")
+                    if rc in ruts_db:
+                        errores.append(f"Fila {n}: el RUT «{rut_val}» ya existe en la base de datos.")
+                    ruts_vistos.add(rc)
+            mail_val = limpio(fila.get("correo_cliente"))
+            if mail_val and not valida_correo(str(mail_val)):
+                errores.append(f"Fila {n}: el correo «{mail_val}» no es válido.")
+        for c in cfg["fechas"]:
+            v = limpio(fila.get(c))
+            if v not in (None, "") and pd.isna(pd.to_datetime(v, errors="coerce")):
+                errores.append(f"Fila {n}: «{c}» no es una fecha válida.")
+        for c in cfg["enteros"]:
+            v = limpio(fila.get(c))
+            if v not in (None, ""):
+                try:
+                    int(float(v))
+                except (TypeError, ValueError):
+                    errores.append(f"Fila {n}: «{c}» debe ser un número entero.")
+        for c in cfg["numericos"]:
+            v = limpio(fila.get(c))
+            if v not in (None, ""):
+                try:
+                    if float(v) <= 0:
+                        errores.append(f"Fila {n}: «{c}» debe ser mayor que cero.")
+                except (TypeError, ValueError):
+                    errores.append(f"Fila {n}: «{c}» debe ser un número.")
+    return errores
+
+
+def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
+    cols = cfg["obligatorias"] + cfg["opcionales"]
+    out = []
+    for fila in df.to_dict("records"):
+        r = {}
+        for c in cols:
+            v = limpio(fila.get(c))
+            if v in (None, ""):
+                r[c] = None
+            elif c in cfg["fechas"]:
+                r[c] = pd.to_datetime(v).date().isoformat()
+            elif c in cfg["enteros"]:
+                r[c] = int(float(v))
+            elif c in cfg["numericos"]:
+                r[c] = float(v)
+            else:
+                r[c] = str(v).strip()
+        if tabla == "proyecto" and r.get("estado_proyecto") is not None:
+            r["estado_proyecto"] = norm_estado(r["estado_proyecto"])
+        if tabla == "cliente":
+            r.pop("id_cliente", None)
+            if r.get("rut"):
+                r["rut"] = norm_rut(r["rut"])
+        out.append(r)
+    return out
+
+
+def registrar_carga_log(nombre_archivo: str, tipo_plantilla: str, estado_carga: str, filas_total: int, errores: list[str]):
+    try:
+        sb().table("carga_plantilla").insert({
+            "nombre_archivo": nombre_archivo,
+            "tipo_plantilla": tipo_plantilla,
+            "estado_carga": estado_carga,
+            "filas_total": int(filas_total),
+            "filas_error": int(len(errores)),
+            "detalle_errores": errores[:50] if errores else None,
+        }).execute()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def pg_planillas():
+    estado = ss.get("planilla_estado")
+    if estado and estado[0] == "error":
+        banner("Cargar planillas", "No se pudo cargar la planilla. Corrige los errores indicados y vuelve a intentarlo.", "error")
+    elif estado and estado[0] == "ok":
+        banner("Cargar planillas", f"Planilla cargada: se importaron {estado[1]} filas en {estado[2]}.", "ok")
+    else:
+        banner("Cargar planillas", "Importa clientes o proyectos de forma masiva desde un archivo Excel o CSV.")
+
+    with st.container(key="panel_planillas"):
+        panel_cab("Archivo de planilla", "Elige el destino, revisa las columnas esperadas y sube tu archivo.")
+        destino = st.radio("Destino de los datos", list(PLANILLAS), horizontal=True, key="pl_destino")
+        cfg = PLANILLAS[destino]
+        md(
+            f'<div class="aviso">{svg("info", 18)}<span><b>Columnas obligatorias:</b> {esc(", ".join(cfg["obligatorias"]))}. '
+            f'<b>Opcionales:</b> {esc(", ".join(cfg["opcionales"]))}.</span></div>'
+        )
+        d1, d2 = st.columns([1.4, 2.2])
+        with d1:
+            st.download_button("Descargar plantilla vacía", plantilla_excel(destino),
+                               file_name=f"plantilla_{destino.lower()}.xlsx",
+                               icon=":material/download:", key="dl_plantilla", use_container_width=True)
+        with d2:
+            if destino == "Clientes":
+                st.download_button("Descargar planilla de prueba (5 clientes)", plantilla_clientes_demo_excel(),
+                                   file_name="clientes_prueba_5.xlsx",
+                                   icon=":material/table_view:", key="dl_plantilla_demo", use_container_width=True)
+        archivo = st.file_uploader("Selecciona o arrastra tu planilla", type=["xlsx", "csv"], key="pl_archivo")
+
+        df = None
+        if archivo is not None:
+            try:
+                df = leer_planilla(archivo)
+                st.caption(f"{len(df)} filas detectadas en «{archivo.name}».")
+                st.dataframe(df.head(10), use_container_width=True, hide_index=True)
+            except Exception as e:  # noqa: BLE001
+                st.error(f"No se pudo leer el archivo: {e}")
+                df = None
+
+        if estado and estado[0] == "error":
+            lista = "".join(f"<li>{esc(e)}</li>" for e in estado[1][:25])
+            extra = f'<li>…y {len(estado[1]) - 25} errores más.</li>' if len(estado[1]) > 25 else ""
+            md(f'<div class="err-login" style="align-items:flex-start">{svg("alert", 18)}<ul style="margin:0;padding-left:18px">{lista}{extra}</ul></div>')
+
+        md('<div class="divisor"></div>')
+        h, b = st.columns([6, 2], vertical_alignment="center")
+        with h:
+            md('<div class="form-hint">Revisa la información antes de importar la planilla.</div>')
+        with b:
+            importar = st.button("Importar planilla", type="primary", icon=":material/upload:",
+                                 use_container_width=True, disabled=df is None, key="btn_importar")
+
+    if importar and df is not None:
+        errores = validar_planilla(df, cfg, cfg["tabla"])
+        if errores:
+            registrar_carga_log(archivo.name, destino, "error", len(df), errores)
+            ss["planilla_estado"] = ("error", errores)
+        else:
+            regs = registros_planilla(df, cfg, cfg["tabla"])
+            try:
+                for i in range(0, len(regs), 100):
+                    sb().table(cfg["tabla"]).insert(regs[i:i + 100]).execute()
+                registrar_carga_log(archivo.name, destino, "completada", len(regs), [])
+                invalidar()
+                ss["planilla_estado"] = ("ok", len(regs), destino)
+            except Exception as e:  # noqa: BLE001
+                msg_err = [f"Error al guardar en Supabase: {e}"]
+                registrar_carga_log(archivo.name, destino, "error", len(regs), msg_err)
+                ss["planilla_estado"] = ("error", msg_err)
+        st.rerun()
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Proyectos + Etapas visuales tipo Foto 3
+# ══════════════════════════════════════════════════════════════════════
+def limpiar_filtros(prefijo: str):
+    for k in [k for k in ss.keys() if k.startswith(prefijo)]:
+        ss.pop(k, None)
+
+
+def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
+    """Marca o desmarca una etapa en proyecto_etapa y actualiza el estado del proyecto."""
+    _, por_nom = mapa_etapas()
+    try:
+        if ya_completada:
+            # Desmarca desde orden_etapa hacia adelante
+            ids_a_borrar = []
+            for ord_i, nom_et in ETAPAS_PROYECTO:
+                if ord_i >= orden_etapa:
+                    ide = por_nom.get(nom_et.lower()) or ord_i
+                    ids_a_borrar.append(ide)
+            if ids_a_borrar:
+                sb().table("proyecto_etapa").delete().eq("id_proyecto", id_proy).in_("id_etapa", ids_a_borrar).execute()
+            nuevo_max = orden_etapa - 1
+        else:
+            # Completa todas las etapas pendientes hasta orden_etapa
+            existentes_df = sb().table("proyecto_etapa").select("id_etapa").eq("id_proyecto", id_proy).execute().data or []
+            existentes_ids = {entero(x.get("id_etapa")) for x in existentes_df}
+            nuevas = []
+            for ord_i, nom_et in ETAPAS_PROYECTO:
+                if ord_i <= orden_etapa:
+                    ide = por_nom.get(nom_et.lower()) or ord_i
+                    if ide not in existentes_ids:
+                        nuevas.append({
+                            "id_proyecto": id_proy,
+                            "id_etapa": ide,
+                            "fecha_etapa": date.today().isoformat(),
+                        })
+            if nuevas:
+                sb().table("proyecto_etapa").insert(nuevas).execute()
+            nuevo_max = orden_etapa
+
+        sincronizar_estado_por_etapas(id_proy, nuevo_max)
+        invalidar()
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo actualizar la etapa: {e}")
+
+
+def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
+    """Renderiza cada proyecto replicando el diseño de tarjeta y 7 etapas de la Foto 3."""
+    idp = entero(r["id_proyecto"])
+    et_act, av_calc, hist_et = avance_por_etapa(idp, r["estado"], pe, etapas_id)
+
+    fechas_por_orden: dict[int, str] = {}
+    for hr in hist_et.to_dict("records"):
+        ord_i = entero(hr.get("orden"))
+        if ord_i is not None:
+            fechas_por_orden[ord_i] = fecha_corta_txt(hr.get("fecha_etapa"))
+
+    completadas = set(fechas_por_orden.keys())
+    if r["estado"] == ESTADO_TERMINADO:
+        completadas = {x[0] for x in ETAPAS_PROYECTO}
+    max_comp = max(completadas) if completadas else 0
+    siguiente_orden = max_comp + 1 if max_comp < len(ETAPAS_PROYECTO) else None
+
+    pendientes_noms = [nom for ord_i, nom in ETAPAS_PROYECTO if ord_i not in completadas]
+    prio_txt = f"Prioridad {str(limpio(r.get('prioridad_proyecto')) or 'media').lower()}"
+    if siguiente_orden and siguiente_orden <= len(ETAPAS_PROYECTO):
+        curr_nom = dict(ETAPAS_PROYECTO)[siguiente_orden]
+        resto = [nom for ord_i, nom in ETAPAS_PROYECTO if ord_i > siguiente_orden]
+        if len(resto) > 1:
+            pend_str = f"{', '.join(resto[:-1])} y {resto[-1]} pendientes."
+        elif len(resto) == 1:
+            pend_str = f"{resto[0]} pendiente."
+        else:
+            pend_str = "Última etapa en curso."
+        subtitulo = f"{prio_txt} · {curr_nom} en curso · {pend_str}"
+    elif not pendientes_noms:
+        subtitulo = f"{prio_txt} · Todas las etapas completadas."
+    else:
+        subtitulo = f"{prio_txt} · {et_act}"
+
+    cod = f"PRJ-{idp:03d}" if idp is not None else "PRJ"
+    pres_txt = clp(r["presupuesto_n"]) if r["presupuesto_n"] else "$0"
+    f_entrega = fecha_corta_txt(r.get("fecha_termino_real") or r.get("fecha_termino_estimada"))
+    et_header = dict(ETAPAS_PROYECTO).get(siguiente_orden, et_act)
+
+    with st.container(key=f"panel_proy_card_{idp}"):
+        md(
+            f'<div class="proy-card-head">'
+            f'<div><span class="proy-code">{esc(cod)}</span><span class="proy-title">{esc(r["nombre_proyecto"])}</span>'
+            f'<div class="proy-sub">{esc(subtitulo)}</div></div>'
+            f'<div>{badge_estado(r["estado"])}</div></div>'
+        )
+        md(
+            f'<div class="proy-meta">'
+            f'<div><div class="ml">Cliente</div><div class="mv">{esc(r["cliente"])}</div></div>'
+            f'<div><div class="ml">Tipo cliente</div><div class="mv">{esc(r["tipo_cli"])}</div></div>'
+            f'<div><div class="ml">Fecha de entrega</div><div class="mv">{esc(f_entrega)}</div></div>'
+            f'<div><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">'
+            f'<span class="ml" style="margin:0">Avance del proyecto</span>'
+            f'<span class="mv">{av_calc:.0f} %</span></div>'
+            f'<div class="barra"><i style="width:{av_calc:.0f}%"></i></div></div>'
+            f'</div>'
+        )
+        md(f'<div class="proy-pres-box"><div class="pl">Presupuesto</div><div class="pv">{esc(pres_txt)}</div></div>')
+        md(
+            f'<div class="etapas-bar">'
+            f'<b>Etapa actual: {esc(et_header)}</b>'
+            f'<span>{len(completadas)} de {len(ETAPAS_PROYECTO)} etapas completadas</span></div>'
+        )
+
+        cols = st.columns(len(ETAPAS_PROYECTO), gap="small")
+        for col, (ord_i, nom_et) in zip(cols, ETAPAS_PROYECTO):
+            done = ord_i in completadas
+            is_curr = (ord_i == siguiente_orden)
+            tile_cls = "etapa-tile actual" if is_curr else "etapa-tile"
+            chk_cls = "et-chk done" if done else ("et-chk curr" if is_curr else "et-chk pend")
+            chk_txt = "✓" if done else ""
+            sub_txt = (
+                fechas_por_orden.get(ord_i, "Completada")
+                if done else ("En curso" if is_curr else "Pendiente")
+            )
+            with col:
+                md(
+                    f'<div class="{tile_cls}">'
+                    f'<div class="et-top"><span class="{chk_cls}">{chk_txt}</span><span>{esc(nom_et)}</span></div>'
+                    f'<div class="et-sub">{esc(sub_txt)}</div></div>'
+                )
+                if idp is not None:
+                    lbl_btn = "Desmarcar" if done else "Completar"
+                    st.button(
+                        lbl_btn,
+                        key=f"btn_et_{idp}_{ord_i}",
+                        type="primary" if is_curr else "secondary",
+                        use_container_width=True,
+                        on_click=toggle_etapa_proyecto,
+                        args=(idp, ord_i, done),
+                    )
+
+
+def pg_proyectos():
+    p = proyectos_df()
+    n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
+    encabezado("Proyectos", "Consulta, filtra por estado y actualiza las etapas de cada proyecto.")
+
+    opciones_tab = ["Todos", ESTADO_EN_CURSO, ESTADO_TERMINADO, ESTADO_POR_INICIAR]
+    etiquetas_tab = {"Todos": f"Todos ({len(p)})"} | {e: f"{ETIQUETA_ESTADO[e]} ({n[e]})" for e in ESTADOS_FORM}
+    sel_estado_tab = tabs("proy_estado_tab", opciones_tab, etiquetas_tab)
+
+    with st.container(key="panel_filtros_proy"):
+        a, b, c = st.columns([2.6, 1.2, 1.2])
+        q = a.text_input("Buscar", key="fp_q", placeholder="Buscar por proyecto o cliente")
+        tip = b.selectbox("Tipo de proyecto", sorted(p["tipo_proyecto"].dropna().unique()) or TIPOS_PROYECTO,
+                          key="fp_tipo", index=None, placeholder="Todos")
+        pri = c.selectbox("Prioridad", PRIORIDADES, key="fp_prioridad", index=None, placeholder="Todas")
+        st.button("Limpiar filtros", key="fp_limpiar", on_click=limpiar_filtros, args=("fp_",))
+
+    v = p
+    if sel_estado_tab != "Todos":
+        v = v[v["estado"] == sel_estado_tab]
+    if q:
+        patron = q.strip().lower()
+        v = v[v["nombre_proyecto"].fillna("").str.lower().str.contains(patron, regex=False)
+              | v["cliente"].fillna("").str.lower().str.contains(patron, regex=False)]
+    if tip:
+        v = v[v["tipo_proyecto"] == tip]
+    if pri:
+        v = v[v["prioridad_proyecto"].fillna("").str.lower() == pri.lower()]
+    v = v.sort_values("fecha_inicio", ascending=False, na_position="last")
+
+    with st.container(key="panel_lista_proy"):
+        panel_cab("Listado de proyectos", f"{len(v)} de {len(p)} proyectos")
+        lista_proyectos(v)
+
+    pe = consulta("proyecto_etapa")
+    etapas_id, _ = mapa_etapas()
+    st.markdown('<div class="sec-t">Etapas y seguimiento por proyecto</div>', unsafe_allow_html=True)
+    if v.empty:
+        md('<div class="ctx">No hay proyectos en este estado.</div>')
+    else:
+        for r in v.head(30).to_dict("records"):
+            tarjeta_proyecto_etapas(r, pe, etapas_id)
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Clientes (sin tipo_cliente, Región -> Comuna cascada)
+# ══════════════════════════════════════════════════════════════════════
+def al_cambiar_region():
+    ss["nc_comuna"] = None
+
+
+def registrar_cliente():
+    s = ss
+    err: dict[str, str] = {}
+    if not (s.get("nc_nombre") or "").strip():
+        err["nc_nombre"] = "Ingresa el nombre del cliente."
+    if not (s.get("nc_rut") or "").strip() or not valida_rut(s.get("nc_rut")):
+        err["nc_rut"] = "Ingresa un RUT válido."
+    if not valida_correo(s.get("nc_correo", "")):
+        err["nc_correo"] = "Ingresa un correo electrónico válido."
+    if s.get("nc_tel") and not valida_telefono(s["nc_tel"]):
+        err["nc_tel"] = "Ingresa un teléfono válido."
+    s["errores"] = err
+    if err:
+        s["resultado_cli"] = None
+        return
+
+    rut_formateado = norm_rut(s["nc_rut"])
+    payload = {
+        "rut": rut_formateado,
+        "nombre_cliente": s["nc_nombre"].strip(),
+        "nombre_empresa": (s.get("nc_empresa") or "").strip() or None,
+        "correo_cliente": s["nc_correo"].strip(),
+        "telefono_cliente": (s.get("nc_tel") or "").strip() or None,
+        "region_cliente": s.get("nc_region"),
+        "comuna_cliente": s.get("nc_comuna"),
+    }
+    try:
+        sb().table("cliente").insert(payload).execute()
+        invalidar()
+        for k in ("nc_nombre", "nc_rut", "nc_correo", "nc_tel", "nc_empresa"):
+            s[k] = ""
+        s["nc_region"] = None
+        s["nc_comuna"] = None
+        s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_formateado}.")
+    except Exception as e:  # noqa: BLE001
+        s["resultado_cli"] = ("error", f"No se pudo registrar el cliente: {e}")
+
+
+def lista_clientes_html(df: pd.DataFrame, conteo: dict):
+    if df.empty:
+        md('<div class="ctx" style="padding:24px 0;text-align:center">No hay clientes para mostrar.</div>')
+        return
+    h = (
+        '<div class="lista"><div class="fila cab" style="grid-template-columns:1fr 2fr 2.1fr 1.6fr .8fr">'
+        '<div>RUT</div><div>Cliente</div><div>Contacto</div><div>Ubicación</div><div>Proyectos</div></div>'
+    )
+    for r in df.to_dict("records"):
+        idc = entero(r["id_cliente"])
+        rut_txt = limpio(r.get("rut")) or (str(idc) if idc is not None else "—")
+        emp_nom = limpio(r.get("nombre_empresa"))
+        nombre = emp_nom or limpio(r.get("nombre_cliente")) or "—"
+        sub = f'Contacto: {esc(limpio(r.get("nombre_cliente")))}' if emp_nom and limpio(r.get("nombre_cliente")) else ""
+        ubic = ", ".join(x for x in (limpio(r.get("comuna_cliente")), limpio(r.get("region_cliente"))) if x) or "—"
+        h += (
+            f'<div class="fila" style="grid-template-columns:1fr 2fr 2.1fr 1.6fr .8fr">'
+            f'<div><b>{esc(rut_txt)}</b></div>'
+            f'<div><div class="nom">{esc(nombre)}</div><div class="sub">{sub}</div></div>'
+            f'<div>{esc(limpio(r.get("correo_cliente")) or "—")}<div class="sub">{esc(limpio(r.get("telefono_cliente")) or "")}</div></div>'
+            f'<div>{esc(ubic)}</div><div>{conteo.get(idc, 0)}</div></div>'
+        )
+    md(h + "</div>")
+
+
+def pg_clientes():
+    c = consulta("cliente")
+    p = consulta("proyecto")
+    conteo = p["id_cliente"].map(entero).dropna().value_counts().to_dict()
+    encabezado("Clientes", "Consulta a tus clientes y registra nuevos accesos al portal.")
+
+    r = ss.get("resultado_cli")
+    if r:
+        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else "error")
+
+    with st.expander("Registrar cliente", expanded=bool(ss.get("errores"))):
+        err = ss.get("errores", {})
+        st.markdown(css_errores(err), unsafe_allow_html=True)
+        a, b = st.columns([2, 1.4])
+        with a:
+            st.text_input("Nombre del cliente *", key="nc_nombre", placeholder="Nombre y apellido")
+            mensaje_error("nc_nombre")
+        with b:
+            st.text_input("RUT *", key="nc_rut", placeholder="12.345.678-9")
+            mensaje_error("nc_rut")
+        a, b = st.columns(2)
+        with a:
+            st.text_input("Correo electrónico *", key="nc_correo", placeholder="correo@ejemplo.cl")
+            mensaje_error("nc_correo")
+        with b:
+            st.text_input("Teléfono", key="nc_tel", placeholder="+56 9 1234 5678")
+            mensaje_error("nc_tel")
+
+        st.text_input("Nombre de la empresa *", key="nc_empresa", placeholder="Nombre de la empresa")
+
+        reg_col, com_col = st.columns(2)
+        with reg_col:
+            reg_sel = st.selectbox(
+                "Región", REGIONES, key="nc_region", index=None,
+                placeholder="Selecciona primero una región", on_change=al_cambiar_region,
+            )
+        with com_col:
+            comunas_disp = COMUNAS_POR_REGION.get(reg_sel, []) if reg_sel else []
+            st.selectbox(
+                "Comuna", comunas_disp, key="nc_comuna", index=None,
+                placeholder="Selecciona una comuna" if reg_sel else "Selecciona una región primero",
+                disabled=not bool(reg_sel),
+            )
+        st.button("Registrar cliente", type="primary", icon=":material/add:", on_click=registrar_cliente, key="btn_reg_cli")
+
+    with st.container(key="panel_filtros_cli"):
+        q = st.text_input("Buscar", key="fc_q", placeholder="Buscar por RUT, nombre, empresa o correo")
+        st.button("Limpiar filtros", key="fc_limpiar", on_click=limpiar_filtros, args=("fc_",))
+    v = c
+    if q:
+        pat = q.strip().lower()
+        txt = (
+            v["rut"].fillna("") + " " + v["nombre_cliente"].fillna("") + " "
+            + v["nombre_empresa"].fillna("") + " " + v["correo_cliente"].fillna("")
+        ).str.lower()
+        v = v[txt.str.contains(pat, regex=False)]
+    with st.container(key="panel_lista_cli"):
+        panel_cab("Listado de clientes", f"{len(v)} de {len(c)} clientes")
+        lista_clientes_html(v, conteo)
+    pie_admin()
+
+def lista_clientes_html(df: pd.DataFrame, conteo: dict):
+    if df.empty:
+        md('<div class="ctx" style="padding:24px 0;text-align:center">No hay clientes para mostrar.</div>')
+        return
+    h = (
+        '<div class="lista"><div class="fila cab cols-cli"><div>RUT</div><div>Cliente</div><div>Perfil</div>'
+        '<div>Contacto</div><div>Ubicación</div><div>Proyectos</div></div>'
+    )
+    for r in df.to_dict("records"):
+        idc = entero(r["id_cliente"])
+        rut_txt = limpio(r.get("rut")) or (str(idc) if idc is not None else "—")
+        emp_nom = limpio(r.get("nombre_empresa"))
+        emp = bool(emp_nom)
+        nombre = emp_nom or limpio(r.get("nombre_cliente")) or "—"
+        sub = f'Contacto: {esc(limpio(r.get("nombre_cliente")))}' if emp and limpio(r.get("nombre_cliente")) else ""
+        ubic = ", ".join(x for x in (limpio(r.get("comuna_cliente")), limpio(r.get("region_cliente"))) if x) or "—"
+        h += (
+            f'<div class="fila cols-cli"><div><b>{esc(rut_txt)}</b></div>'
+            f'<div><div class="nom">{esc(nombre)}</div><div class="sub">{sub}</div></div>'
+            f'<div>{badge_tipo_cliente("Empresa" if emp else "Particular")}</div>'
+            f'<div>{esc(limpio(r.get("correo_cliente")) or "—")}<div class="sub">{esc(limpio(r.get("telefono_cliente")) or "")}</div></div>'
+            f'<div>{esc(ubic)}</div><div>{conteo.get(idc, 0)}</div></div>'
+        )
+    md(h + "</div>")
+
+
+def pg_clientes():
+    c = consulta("cliente")
+    p = consulta("proyecto")
+    conteo = p["id_cliente"].map(entero).dropna().value_counts().to_dict()
+    encabezado("Clientes", "Consulta a tus clientes y registra nuevos accesos al portal.")
+
+    r = ss.get("resultado_cli")
+    if r:
+        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else "error")
+
+    with st.expander("Registrar cliente", expanded=bool(ss.get("errores"))):
+        err = ss.get("errores", {})
+        st.markdown(css_errores(err), unsafe_allow_html=True)
+        a, b = st.columns([2, 1.4])
+        with a:
+            st.text_input("Nombre del cliente *", key="nc_nombre", placeholder="Nombre y apellido")
+            mensaje_error("nc_nombre")
+        with b:
+            st.text_input("RUT *", key="nc_rut", placeholder="12.345.678-9")
+            mensaje_error("nc_rut")
+        a, b = st.columns(2)
+        with a:
+            st.text_input("Correo electrónico *", key="nc_correo", placeholder="correo@ejemplo.cl")
+            mensaje_error("nc_correo")
+        with b:
+            st.text_input("Teléfono", key="nc_tel", placeholder="+56 9 1234 5678")
+            mensaje_error("nc_tel")
+
+        st.text_input("Nombre de la empresa (opcional)", key="nc_empresa",
+                      placeholder="Déjalo en blanco si es cliente particular")
+
+        reg_col, com_col = st.columns(2)
+        with reg_col:
+            reg_sel = st.selectbox(
+                "Región", REGIONES, key="nc_region", index=None,
+                placeholder="Selecciona primero una región", on_change=al_cambiar_region,
+            )
+        with com_col:
+            comunas_disp = COMUNAS_POR_REGION.get(reg_sel, []) if reg_sel else []
+            st.selectbox(
+                "Comuna", comunas_disp, key="nc_comuna", index=None,
+                placeholder="Selecciona una comuna" if reg_sel else "Selecciona una región primero",
+                disabled=not bool(reg_sel),
+            )
+        st.button("Registrar cliente", type="primary", icon=":material/add:", on_click=registrar_cliente, key="btn_reg_cli")
+
+    with st.container(key="panel_filtros_cli"):
+        a, b = st.columns([3, 1])
+        q = a.text_input("Buscar", key="fc_q", placeholder="Buscar por RUT, nombre, empresa o correo")
+        t = b.selectbox("Perfil", ["Empresa", "Particular"], key="fc_tipo", index=None, placeholder="Todos")
+        st.button("Limpiar filtros", key="fc_limpiar", on_click=limpiar_filtros, args=("fc_",))
+    v = c
+    if q:
+        pat = q.strip().lower()
+        txt = (
+            v["rut"].fillna("") + " " + v["nombre_cliente"].fillna("") + " "
+            + v["nombre_empresa"].fillna("") + " " + v["correo_cliente"].fillna("")
+        ).str.lower()
+        v = v[txt.str.contains(pat, regex=False)]
+    if t == "Empresa":
+        v = v[v["nombre_empresa"].map(lambda x: bool(limpio(x)))]
+    elif t == "Particular":
+        v = v[v["nombre_empresa"].map(lambda x: not bool(limpio(x)))]
+    with st.container(key="panel_lista_cli"):
+        panel_cab("Listado de clientes", f"{len(v)} de {len(c)} clientes")
+        lista_clientes_html(v, conteo)
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Tutorías (RF13)
+# ══════════════════════════════════════════════════════════════════════
+def pg_tutorias():
+    hoy = date.today()
+    encabezado("Tutorías", "Registro y gestión de tutorías académicas y sus horarios semanales.")
+
+    if ss.pop("_limpiar_tut_nom", False):
+        ss["tut_nom"] = ""
+
+    if ss.get("tut_msg"):
+        tipo_m, txt_m = ss.pop("tut_msg")
+        banner("Tutorías", txt_m, tipo_m)
+
+    with st.container(key="panel_reg_tutoria"):
+        panel_cab("Registrar nueva tutoría", "Define el nombre de la tutoría, el período de vigencia y sus días semanales.")
+        tnom = st.text_input("Nombre de la tutoría *", key="tut_nom", placeholder="Tutoría de Matemáticas")
+        ta, tb = st.columns(2)
+        tf_ini = ta.date_input("Fecha de inicio *", value=hoy, format="DD/MM/YYYY", key="tut_fini")
+        tf_fin = tb.date_input("Fecha de término *", value=hoy, format="DD/MM/YYYY", key="tut_ffin")
+
+        todos_tut = st.checkbox("Seleccionar todos los días de la semana", key="tut_todos_dias")
+        dias_tut_sel = st.multiselect(
+            "Días de la semana *",
+            options=DIAS_SEMANA,
+            default=DIAS_SEMANA if todos_tut else ["Lun"],
+            key="tut_dias",
+            placeholder="Selecciona uno o más días",
+        )
+        th1, th2 = st.columns(2)
+        thi = th1.time_input("Hora inicio *", value=time(10, 0), key="tut_hi")
+        thf = th2.time_input("Hora fin *", value=time(12, 0), key="tut_hf")
+
+        if st.button("Registrar tutoría", type="primary", icon=":material/add:", key="btn_reg_tut"):
+            if not (tnom or "").strip():
+                st.error("Ingresa el nombre de la tutoría.")
+            elif not dias_tut_sel:
+                st.error("Selecciona al menos un día de la semana.")
+            elif tf_fin < tf_ini:
+                st.error("La fecha de término debe ser igual o posterior a la fecha de inicio.")
+            elif thi >= thf:
+                st.error("La hora de inicio debe ser anterior a la hora de fin.")
+            else:
+                try:
+                    r_tut = sb().table("tutoria").insert({
+                        "nombre": tnom.strip(),
+                        "fecha_inicio": tf_ini.isoformat(),
+                        "fecha_fin": tf_fin.isoformat(),
+                    }).execute()
+                    idt = entero((r_tut.data or [{}])[0].get("id_tutoria"))
+                    if idt is not None:
+                        filas_hor = [
+                            {
+                                "id_tutoria": idt,
+                                "dia_semana": DIAS_MAP_1_7[d],
+                                "hora_inicio": thi.strftime("%H:%M:%S"),
+                                "hora_fin": thf.strftime("%H:%M:%S"),
+                            }
+                            for d in dias_tut_sel
+                        ]
+                        sb().table("tutoria_horario").insert(filas_hor).execute()
+                    ss["_limpiar_tut_nom"] = True
+                    invalidar()
+                    ss["tut_msg"] = ("ok", f"Tutoría registrada correctamente para {', '.join(dias_tut_sel)}.")
+                    st.rerun()
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"No se pudo registrar la tutoría: {e}")
+
+    tut = consulta("tutoria")
+    th = consulta("tutoria_horario")
+    with st.container(key="panel_lista_tutorias"):
+        panel_cab("Tutorías registradas", f"{len(tut)} tutorías en el sistema")
+        if tut.empty:
+            md('<div class="ctx" style="padding:12px 0">Aún no hay tutorías registradas.</div>')
+        else:
+            filas = []
+            for r in tut.to_dict("records"):
+                idt = entero(r.get("id_tutoria"))
+                sub_h = th[th["id_tutoria"].map(entero) == idt] if not th.empty else pd.DataFrame()
+                if sub_h.empty:
+                    filas.append({
+                        "ID": idt,
+                        "Tutoría": limpio(r.get("nombre")) or "—",
+                        "Inicio": fecha_txt(r.get("fecha_inicio")),
+                        "Término": fecha_txt(r.get("fecha_fin")),
+                        "Día": "—",
+                        "Horario": "Sin horario",
+                    })
+                else:
+                    for h in sub_h.to_dict("records"):
+                        ds = entero(h.get("dia_semana"))
+                        dia_lbl = NUM_A_DIA.get(ds, DIAS_SEMANA[ds % 7]) if ds is not None else "—"
+                        filas.append({
+                            "ID": idt,
+                            "Tutoría": limpio(r.get("nombre")) or "—",
+                            "Inicio": fecha_txt(r.get("fecha_inicio")),
+                            "Término": fecha_txt(r.get("fecha_fin")),
+                            "Día": dia_lbl,
+                            "Horario": f"{hora_txt(h.get('hora_inicio'))} – {hora_txt(h.get('hora_fin'))}",
+                        })
+            st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+    pie_admin()
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Personal (RF15, RF16, RF18)
+# ══════════════════════════════════════════════════════════════════════
+def pg_personal():
+    hoy = date.today()
+    u_adm = ss.get("usuario") or {}
+    encabezado("Personal", "Gestión de horario de trabajo, bloqueos personales y datos de la cuenta.")
+
+    if ss.pop("_limpiar_blq_mot", False):
+        ss["blq_mot"] = ""
+    if ss.pop("_limpiar_adm_pw", False):
+        ss["adm_pw_nueva"] = ""
+        ss["adm_pw_conf"] = ""
+
+    if ss.get("pers_msg"):
+        tipo_p, txt_p = ss.pop("pers_msg")
+        banner("Personal", txt_p, tipo_p)
+
+    c1, c2 = st.columns(2)
+    with c1:
+        with st.container(key="panel_pers_jornada"):
+            panel_cab("Horario de trabajo", "Define tu jornada laboral semanal vigente.")
+            todos_ht = st.checkbox("Seleccionar todos los días", key="ht_todos_dias")
+            hdias_sel = st.multiselect(
+                "Días de la semana",
+                options=DIAS_SEMANA,
+                default=DIAS_SEMANA if todos_ht else ["Lun", "Mar", "Mié", "Jue", "Vie"],
+                key="ht_dias",
+                placeholder="Selecciona uno o más días",
+            )
+            hh1, hh2 = st.columns(2)
+            hhi = hh1.time_input("Inicio jornada", value=time(9, 0), key="ht_hi")
+            hhf = hh2.time_input("Fin jornada", value=time(18, 0), key="ht_hf")
+            hv_desde = st.date_input("Vigente desde", value=hoy, format="DD/MM/YYYY", key="ht_vdesde")
+            if st.button("Guardar horario laboral", type="primary", icon=":material/check:", key="btn_reg_ht", use_container_width=True):
+                if not hdias_sel:
+                    st.error("Selecciona al menos un día de la semana.")
+                elif hhi >= hhf:
+                    st.error("La hora de inicio debe ser anterior a la hora de fin.")
+                else:
+                    try:
+                        filas_ht = [
+                            {
+                                "dia_semana": DIAS_MAP_1_7[d],
+                                "hora_inicio": hhi.strftime("%H:%M:%S"),
+                                "hora_fin": hhf.strftime("%H:%M:%S"),
+                                "vigente_desde": hv_desde.isoformat(),
+                                "activo": True,
+                            }
+                            for d in hdias_sel
+                        ]
+                        sb().table("horario_trabajo").insert(filas_ht).execute()
+                        invalidar()
+                        ss["pers_msg"] = ("ok", f"Horario laboral guardado correctamente ({', '.join(hdias_sel)}).")
+                        st.rerun()
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Error al guardar horario: {e}")
+
+    with c2:
+        with st.container(key="panel_pers_bloqueo"):
+            panel_cab("Bloquear horario", "Registra ausencias personales, vacaciones o bloques ocupados.")
+            btipo = st.selectbox("Tipo de bloqueo", TIPOS_BLOQUEO, key="blq_tipo")
+            bmot = st.text_input("Motivo", key="blq_mot", placeholder="Ej: Vacaciones, trámite médico o reunión")
+            ba, bb = st.columns(2)
+            bf_ini = ba.date_input("Desde", value=hoy, format="DD/MM/YYYY", key="blq_fini")
+            bf_fin = bb.date_input("Hasta", value=hoy, format="DD/MM/YYYY", key="blq_ffin")
+            bh1, bh2 = st.columns(2)
+            bhi = bh1.time_input("Hora inicio", value=time(9, 0), key="blq_hi")
+            bhf = bh2.time_input("Hora fin", value=time(18, 0), key="blq_hf")
+            if st.button("Registrar bloqueo", type="primary", icon=":material/block:", key="btn_reg_blq", use_container_width=True):
+                if bf_fin >= bf_ini:
+                    try:
+                        sb().table("bloqueo_horario").insert({
+                            "tipo": btipo.strip().lower(),
+                            "motivo": (bmot or "").strip() or None,
+                            "fecha_inicio": bf_ini.isoformat(),
+                            "fecha_fin": bf_fin.isoformat(),
+                            "hora_inicio": bhi.strftime("%H:%M:%S") if bhi else None,
+                            "hora_fin": bhf.strftime("%H:%M:%S") if bhf else None,
+                        }).execute()
+                        ss["_limpiar_blq_mot"] = True
+                        invalidar()
+                        ss["pers_msg"] = ("ok", "Bloqueo de horario registrado correctamente.")
+                        st.rerun()
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Error al registrar bloqueo: {e}")
+                else:
+                    st.error("La fecha final debe ser igual o posterior a la inicial.")
+
+    with st.container(key="panel_pers_cuenta"):
+        panel_cab("Datos de contacto y contraseña", "Actualiza tu correo electrónico, teléfono o contraseña de acceso.")
+        ca, cb = st.columns(2)
+        adm_correo_new = ca.text_input("Correo electrónico *", value=u_adm.get("correo", ""), key="adm_pf_correo")
+        adm_tel_new = cb.text_input("Teléfono", value=u_adm.get("telefono", ""), key="adm_pf_tel", placeholder="+56 9 1234 5678")
+        if st.button("Actualizar datos de contacto", type="primary", icon=":material/save:", key="btn_adm_datos"):
+            if not valida_correo(adm_correo_new):
+                st.error("Ingresa un correo electrónico válido.")
+            elif adm_tel_new and not valida_telefono(adm_tel_new):
+                st.error("Ingresa un teléfono válido.")
+            else:
+                try:
+                    id_adm = entero(u_adm.get("id_admin"))
+                    cambios_adm = {
+                        "correo": adm_correo_new.strip(),
+                        "telefono": (adm_tel_new or "").strip() or None,
+                    }
+                    if id_adm is not None:
+                        sb().table("administrador").update(cambios_adm).eq("id_admin", id_adm).execute()
+                    if adm_correo_new.strip().lower() != (u_adm.get("correo") or "").strip().lower():
+                        try:
+                            sb().auth.update_user({"email": adm_correo_new.strip()})
+                        except Exception:  # noqa: BLE001
+                            pass
+                    ss["usuario"] = {**u_adm, **cambios_adm}
+                    invalidar()
+                    ss["pers_msg"] = ("ok", "Datos de contacto del administrador actualizados correctamente.")
+                    st.rerun()
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"No se pudieron actualizar los datos: {e}")
+
+        md('<div class="divisor"></div>')
+        p1, p2 = st.columns(2)
+        pw_nueva = p1.text_input("Nueva contraseña", type="password", key="adm_pw_nueva", placeholder="Mínimo 6 caracteres")
+        pw_conf = p2.text_input("Confirmar nueva contraseña", type="password", key="adm_pw_conf", placeholder="Repite la nueva contraseña")
+        if st.button("Cambiar contraseña", icon=":material/lock:", key="btn_adm_pw"):
+            if len(pw_nueva or "") < 6:
+                st.error("La contraseña debe tener al menos 6 caracteres.")
+            elif pw_nueva != pw_conf:
+                st.error("Las contraseñas no coinciden.")
+            else:
+                try:
+                    sb().auth.update_user({"password": pw_nueva})
+                    ss["_limpiar_adm_pw"] = True
+                    ss["pers_msg"] = ("ok", "Contraseña actualizada correctamente.")
+                    st.rerun()
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"No se pudo cambiar la contraseña: {e}")
+
+    ht_df = consulta("horario_trabajo")
+    blq_df = consulta("bloqueo_horario")
+    with st.container(key="panel_pers_disp"):
+        panel_cab("Disponibilidad y resumen personal", "Consulta tus jornadas configuradas y bloqueos activos.")
+        d_a, d_b = st.columns(2)
+        with d_a:
+            md('<div class="sec-title" style="margin-bottom:8px">Jornadas laborales registradas</div>')
+            if ht_df.empty:
+                md('<div class="ctx">No hay jornadas configuradas aún.</div>')
+            else:
+                v_ht = ht_df.copy()
+                v_ht["Día"] = v_ht["dia_semana"].map(lambda x: NUM_A_DIA.get(entero(x), "—"))
+                v_ht["Inicio"] = v_ht["hora_inicio"].map(hora_txt)
+                v_ht["Fin"] = v_ht["hora_fin"].map(hora_txt)
+                v_ht["Vigente desde"] = v_ht["vigente_desde"].map(fecha_txt)
+                st.dataframe(v_ht[["Día", "Inicio", "Fin", "Vigente desde", "activo"]].rename(columns={"activo": "Activo"}),
+                             use_container_width=True, hide_index=True)
+        with d_b:
+            md('<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario registrados</div>')
+            if blq_df.empty:
+                md('<div class="ctx">No hay bloqueos de horario registrados.</div>')
+            else:
+                v_blq = blq_df.copy()
+                v_blq["Tipo"] = v_blq["tipo"].map(lambda x: str(x).capitalize() if limpio(x) else "—")
+                v_blq["Desde"] = v_blq["fecha_inicio"].map(fecha_txt)
+                v_blq["Hasta"] = v_blq["fecha_fin"].map(fecha_txt)
+                v_blq["Horario"] = v_blq.apply(
+                    lambda r: f"{hora_txt(r['hora_inicio'])} – {hora_txt(r['hora_fin'])}" if limpio(r.get("hora_inicio")) else "Todo el día",
+                    axis=1,
+                )
+                st.dataframe(
+                    v_blq[["Tipo", "motivo", "Desde", "Hasta", "Horario"]].rename(columns={"motivo": "Motivo"}),
+                    use_container_width=True, hide_index=True,
+                )
+    pie_admin()
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Calendario
+# ══════════════════════════════════════════════════════════════════════
+def mover_mes(delta: int):
+    y, m = ss["cal_y"], ss["cal_m"] + delta
+    if m < 1:
+        y, m = y - 1, 12
+    elif m > 12:
+        y, m = y + 1, 1
+    ss["cal_y"], ss["cal_m"] = y, m
+
+
+def hoy_mes():
+    hoy = date.today()
+    ss["cal_y"], ss["cal_m"] = hoy.year, hoy.month
+
+
+def pg_calendario():
+    hoy = date.today()
+    ss.setdefault("cal_y", hoy.year)
+    ss.setdefault("cal_m", hoy.month)
+    y, m = ss["cal_y"], ss["cal_m"]
+    encabezado("Calendario", "Tutorías, bloqueos de horario e hitos de proyectos.")
+
+    ev_df = eventos_calendario_df(y, m)
+
+    with st.container(key="panel_cal"):
+        a, b, c3, d = st.columns([1, 6, 1, 1.4], vertical_alignment="center")
+        a.button("", icon=":material/chevron_left:", key="cal_prev", on_click=mover_mes, args=(-1,), use_container_width=True)
+        with b:
+            md(f'<div class="mes-t">{MESES[m - 1].capitalize()} de {y}</div>')
+        c3.button("", icon=":material/chevron_right:", key="cal_next", on_click=mover_mes, args=(1,), use_container_width=True)
+        d.button("Hoy", key="cal_hoy", on_click=hoy_mes, use_container_width=True)
+
+        por_dia: dict[int, list] = {}
+        for r in ev_df.to_dict("records"):
+            por_dia.setdefault(int(r["fecha"].day), []).append(r)
+        html_cal = '<div class="cal">' + "".join(f'<div class="dh">{d}</div>' for d in DIAS_SEMANA)
+        for semana in calendar.Calendar(firstweekday=0).monthdatescalendar(y, m):
+            for dia in semana:
+                fuera = dia.month != m
+                clase = "dc" + (" fuera" if fuera else "") + (" hoy" if dia == hoy else "")
+                evs = ""
+                if not fuera:
+                    lista = sorted(por_dia.get(dia.day, []), key=lambda r: str(r["hora_inicio"]))
+                    for r in lista[:3]:
+                        cat = r["categoria"]
+                        cl = "ev-real" if cat == "Tutoría" else "ev-canc" if cat == "Bloqueo" else "ev-prog"
+                        h_lbl = f'{r["hora_inicio"]} ' if r["hora_inicio"] else ""
+                        evs += f'<div class="ev {cl}">{esc(h_lbl)}{esc(r["titulo"])}</div>'
+                    if len(lista) > 3:
+                        evs += f'<div class="ev-mas">+{len(lista) - 3} más</div>'
+                html_cal += f'<div class="{clase}"><div class="dn">{dia.day}</div>{evs}</div>'
+        md(html_cal + "</div>")
+        md('<div class="ctx">Leyenda: <span class="badge b-term">Tutoría</span> '
+           '<span class="badge b-curso">Proyecto / Entrega</span> <span class="badge b-alta">Bloqueo</span></div>')
+
+    with st.container(key="panel_cal_lista"):
+        panel_cab(f"Agenda de {MESES[m - 1]} de {y}", f"{len(ev_df)} eventos en el mes")
+        if ev_df.empty:
+            md('<div class="ctx" style="padding:12px 0">No hay eventos registrados este mes.</div>')
+        else:
+            t = ev_df.sort_values(["fecha", "hora_inicio"]).copy()
+            t["Fecha"] = t["fecha"].dt.strftime("%d/%m/%Y")
+            t["Horario"] = t.apply(
+                lambda r: f'{r["hora_inicio"]} – {r["hora_fin"]}' if r["hora_fin"] else (r["hora_inicio"] or "Todo el día"),
+                axis=1,
+            )
+            st.dataframe(
+                t[["Fecha", "Horario", "categoria", "titulo", "detalle"]]
+                .rename(columns={"categoria": "Tipo", "titulo": "Evento", "detalle": "Detalle"}),
+                use_container_width=True, hide_index=True,
+            )
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ADMINISTRACIÓN · Informes
+# ══════════════════════════════════════════════════════════════════════
+def excel_informe() -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        for nombre, hoja in (("proyecto", "Proyectos"), ("cliente", "Clientes"),
+                             ("proyecto_etapa", "Etapas"), ("tutoria", "Tutorías")):
+            consulta(nombre).to_excel(w, sheet_name=hoja, index=False)
+    return buf.getvalue()
+
+
+def pg_informes():
+    p = proyectos_df()
+    c = consulta("cliente")
+    ahora = datetime.now()
+    n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
+    total = len(p)
+
+    a, b = st.columns([6, 1.5], vertical_alignment="center")
+    with a:
+        encabezado("Informes", "Vista rápida de proyectos, clientes y finanzas para una toma de decisiones clara.")
+    with b:
+        st.download_button("Exportar informe", excel_informe(), icon=":material/download:", key="dl_informe",
+                           file_name=f"informe_{ahora:%Y%m%d}.xlsx", use_container_width=True)
+
+    md(
+        f'<div style="display:flex;justify-content:space-between;align-items:center">'
+        f'<div style="display:flex;gap:12px"><span class="chip">{MESES[ahora.month - 1].capitalize()} {ahora.year}</span>'
+        f'<span class="chip">{total} proyectos</span></div>'
+        f'<span class="ctx" style="font-size:12px">Estado al {ahora:%d/%m/%Y %H:%M} · {total} proyectos · {len(c)} clientes</span></div>'
+    )
+
+    avance_prom = float(p["avance"].mean()) if total else 0.0
+    n_emp = int(c["nombre_empresa"].map(lambda x: bool(limpio(x))).sum()) if not c.empty else 0
+    n_part = len(c) - n_emp
+    pres_total = float(p["presupuesto_n"].sum())
+    por_tipo = {t: float(p.loc[p["tipo_cli"] == t, "presupuesto_n"].sum()) for t in ("Empresa", "Particular", "Personal")}
+    md(
+        '<div class="kpis">'
+        + kpi("Proyectos", str(total), f"{n[ESTADO_EN_CURSO]} en curso · {n[ESTADO_TERMINADO]} terminados · {n[ESTADO_POR_INICIAR]} por iniciar", True)
+        + kpi("Avance promedio", f"{avance_prom:.0f} %".replace(".", ","), f"Promedio de los {total} proyectos")
+        + kpi("Clientes únicos", str(len(c)), f"{n_emp} empresas · {n_part} particulares")
+        + kpi("Presupuesto total", clp(pres_total),
+              f"Empresa {clp(por_tipo['Empresa'])} · Particular {clp(por_tipo['Particular'])} · Personal {clp(por_tipo['Personal'])}")
+        + "</div>"
+    )
+    md(f'<div class="aviso">{svg("info", 18)}Los indicadores muestran el resumen acumulado de proyectos, clientes y finanzas. '
+       'Los importes corresponden al presupuesto registrado en cada proyecto.</div>')
+
+    md(f'<div style="display:flex;justify-content:space-between;align-items:center"><span class="sec-t">Proyectos</span>'
+       f'<span class="ctx">{total} proyectos · {n[ESTADO_EN_CURSO]} en curso · {n[ESTADO_TERMINADO]} terminados · {n[ESTADO_POR_INICIAR]} por iniciar</span></div>')
+    with st.container(key="panel_inf_proy"):
+        panel_cab("Estado y avance", "Vista general de la cartera de proyectos y su avance acumulado.")
+        donut([("En curso", n[ESTADO_EN_CURSO], C_EN_CURSO), ("Terminados", n[ESTADO_TERMINADO], C_TERMINADO),
+               ("Por iniciar", n[ESTADO_POR_INICIAR], C_POR_INICIAR)], str(total), "proyectos")
+        md(f'<div class="nota-pie">{n[ESTADO_EN_CURSO]} proyectos están en curso, {n[ESTADO_TERMINADO]} ya fueron entregados '
+           f'y {n[ESTADO_POR_INICIAR]} esperan iniciar.</div>')
+
+    con_cli = int(p["id_cliente_i"].notna().sum())
+    md(f'<div style="display:flex;justify-content:space-between;align-items:center"><span class="sec-t">Clientes</span>'
+       f'<span class="ctx">{len(c)} clientes · {n_emp} empresas · {n_part} particulares</span></div>')
+    with st.container(key="panel_inf_cli"):
+        panel_cab("Distribución de clientes", "Vista general de la composición de clientes asociados a proyectos.")
+        donut([("Empresas", n_emp, C_EN_CURSO), ("Particulares", n_part, C_TERMINADO)], str(len(c)), "clientes")
+        md(f'<div class="nota-pie">{n_emp} clientes son empresas y {n_part} son clientes particulares. {con_cli} proyectos están asociados '
+           f'a clientes y {total - con_cli} proyectos son personales.</div>')
+
+    md('<div style="display:flex;justify-content:space-between;align-items:center"><span class="sec-t">Finanzas</span>'
+       '<span class="ctx">Presupuestos registrados · Sin cobros ni gastos registrados</span></div>')
+    with st.container(key="panel_inf_fin"):
+        panel_cab("Distribución del presupuesto", f"{clp(pres_total)} en {total} proyectos · Escala común de $0 a {clp(pres_total)}")
+        por_estado = [(ETIQUETA_ESTADO[e], float(p.loc[p["estado"] == e, "presupuesto_n"].sum()), COLOR_ESTADO[e])
+                      for e in (ESTADO_EN_CURSO, ESTADO_TERMINADO, ESTADO_POR_INICIAR)]
+        md(barras("Por estado de proyecto", por_estado, pres_total)
+           + barras("Por tipo de cliente", [("Empresa", por_tipo["Empresa"], C_EN_CURSO),
+                                            ("Particular", por_tipo["Particular"], C_TERMINADO),
+                                            ("Personal", por_tipo["Personal"], C_POR_INICIAR)], pres_total))
+        md('<div class="nota-pie">El presupuesto no equivale a ingresos. Cobros y gastos no registrados: '
+           'no se calculan ganancia ni saldo por cobrar.</div>')
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  ENVÍO DE CORREO DESDE CLIENTE AL ADMINISTRADOR
+# ══════════════════════════════════════════════════════════════════════
+def obtener_correo_admin_destino() -> str:
+    adm = consulta("administrador")
+    if not adm.empty:
+        for r in adm.to_dict("records"):
+            mail = limpio(r.get("correo"))
+            if mail and "@" in str(mail):
+                return str(mail).strip()
+    return str(st.secrets.get("ADMIN_EMAIL", "analiticasoluciones2026@gmail.com"))
+
+
+def enviar_correo_cliente_a_admin(cliente_info: dict, asunto: str, cuerpo: str, proyecto_nom: str | None) -> tuple[bool, str]:
+    """Envía el correo hacia el admin vía SMTP si está configurado en secrets.toml; si no, prepara enlace mailto."""
+    correo_admin = obtener_correo_admin_destino()
+    correo_cli = (limpio(cliente_info.get("correo_cliente")) or "").strip()
+    nombre_cli = (limpio(cliente_info.get("nombre_cliente")) or "Cliente").strip()
+    rut_cli = (limpio(cliente_info.get("rut")) or "").strip()
+
+    asunto_full = f"[Portal Analítica Soluciones] {asunto}" + (f" · Proyecto: {proyecto_nom}" if proyecto_nom else "")
+    texto_full = (
+        f"Mensaje enviado desde el Portal de Clientes de Analítica Soluciones.\n\n"
+        f"Cliente: {nombre_cli} (RUT: {rut_cli})\n"
+        f"Correo del cliente: {correo_cli}\n"
+        f"Proyecto relacionado: {proyecto_nom or 'General'}\n"
+        f"------------------------------------------------------------\n\n"
+        f"{cuerpo}\n"
+    )
+
+    smtp_host = st.secrets.get("SMTP_HOST")
+    smtp_port = int(st.secrets.get("SMTP_PORT", 587))
+    smtp_user = st.secrets.get("SMTP_USER")
+    smtp_pass = st.secrets.get("SMTP_PASS")
+
+    if smtp_host and smtp_user and smtp_pass:
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = asunto_full
+            msg["From"] = f"{nombre_cli} <{smtp_user}>"
+            msg["To"] = correo_admin
+            if correo_cli:
+                msg["Reply-To"] = correo_cli
+            msg.set_content(texto_full)
+
+            with smtplib.SMTP(str(smtp_host), smtp_port, timeout=15) as server:
+                server.starttls()
+                server.login(str(smtp_user), str(smtp_pass))
+                server.send_message(msg)
+            return True, f"Correo enviado directamente a {correo_admin} (con respuesta dirigida a {correo_cli})."
+        except Exception as e:  # noqa: BLE001
+            return False, f"No se pudo despachar por SMTP ({e}), pero el mensaje quedó guardado en el portal."
+
+    return False, correo_admin
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  PORTAL DEL CLIENTE (sin Horarios de tutorías + envío de correo)
+# ══════════════════════════════════════════════════════════════════════
+def cabecera_cliente():
+    u = ss["usuario"]
+    a, b, c, d = st.columns([5, 1.2, 1.2, 1.4], vertical_alignment="center")
+    with a:
+        md(f'<div class="cli-head">{logo_html(48)}<span class="marca-t">Analitica Soluciones</span></div>')
+    b.button("Inicio", key="cl_nav_inicio", on_click=ir, args=("cliente_inicio",), use_container_width=True,
+             type="primary" if ss["pantalla"] == "cliente_inicio" else "secondary")
+    c.button("Mi perfil", key="cl_nav_perfil", on_click=ir, args=("cliente_perfil",), use_container_width=True,
+             type="primary" if ss["pantalla"] == "cliente_perfil" else "secondary")
+    d.button("Cerrar sesión", key="cl_logout", icon=":material/logout:", on_click=cerrar_sesion, use_container_width=True)
+    return u
+
+
+def datos_cliente():
+    u = ss["usuario"]
+    idc = entero(u.get("id_cliente"))
+    p = consulta("proyecto", "id_cliente", [idc] if idc is not None else []).copy()
+    ids = [entero(x) for x in p["id_proyecto"]]
+    pe = consulta("proyecto_etapa", "id_proyecto", ids)
+    etapas_id, _ = mapa_etapas()
+
+    estados_norm = []
+    etapas_act = []
+    avances = []
+    for r in p.to_dict("records"):
+        idp = entero(r["id_proyecto"])
+        est = norm_estado(r["estado_proyecto"])
+        et_nom, av_et, hist = avance_por_etapa(idp, est, pe, etapas_id)
+        max_ord = int(hist["orden"].max()) if not hist.empty else 0
+        if max_ord >= len(ETAPAS_PROYECTO):
+            est = ESTADO_TERMINADO
+            av_et = 100.0
+        elif max_ord >= 2 and est == ESTADO_POR_INICIAR:
+            est = ESTADO_EN_CURSO
+        estados_norm.append(est)
+        etapas_act.append(et_nom)
+        avances.append(av_et)
+
+    p["estado"] = estados_norm
+    p["etapa_actual"] = etapas_act
+    p["avance"] = avances
+    p["presupuesto_n"] = pd.to_numeric(p["presupuesto"], errors="coerce").fillna(0)
+    p["cliente"] = limpio(u.get("nombre_empresa")) or limpio(u.get("nombre_cliente")) or ""
+    return p, pe, etapas_id
+
+
+def pg_cliente_inicio():
+    u = cabecera_cliente()
+    p, pe, etapas_id = datos_cliente()
+    nombre = (limpio(u.get("nombre_cliente")) or "").split(" ")[0]
+    encabezado(f"Hola, {nombre}" if nombre else "Hola", "Aquí puedes consultar tus proyectos y avances.")
+
+    n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
+    avance_prom = float(p["avance"].mean()) if len(p) else 0.0
+
+    md(
+        '<div class="kpis">'
+        + kpi("Mis proyectos", str(len(p)), "Proyectos asociados a tu cuenta", True)
+        + kpi("En curso", str(n[ESTADO_EN_CURSO]), "Con trabajo activo")
+        + kpi("Terminados", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
+        + kpi("Avance promedio", f"{avance_prom:.0f} %", "Avance global por etapas")
+        + "</div>"
+    )
+
+    with st.container(key="panel_cli_proy"):
+        panel_cab("Mis proyectos", "Estado y avance de cada uno de tus proyectos.")
+        lista_proyectos(p.sort_values("fecha_inicio", ascending=False, na_position="last"))
+        for r in p.to_dict("records"):
+            idp = entero(r["id_proyecto"])
+            et_nom, av_val, hist_et = avance_por_etapa(idp, r["estado"], pe, etapas_id)
+            with st.expander(f'{r["nombre_proyecto"]} · Etapa: {et_nom} ({av_val:.0f} %)'):
+                md(
+                    f'<div class="ctx" style="line-height:1.8">'
+                    f'<b>Etapa actual:</b> {esc(et_nom)} · <b>Porcentaje de avance:</b> {av_val:.0f} % · '
+                    f'<b>Fecha de entrega estimada:</b> {fecha_txt(r["fecha_termino_estimada"])}</div>'
+                )
+                if not hist_et.empty:
+                    h_view = hist_et.copy()
+                    h_view["Fecha"] = h_view["fecha_etapa"].map(fecha_txt)
+                    st.dataframe(h_view[["etapa", "Fecha"]].rename(columns={"etapa": "Etapa completada"}),
+                                 use_container_width=True, hide_index=True)
+                else:
+                    st.caption("Sin etapas registradas aún.")
+
+    correo_cli_actual = (limpio(u.get("correo_cliente")) or "").strip()
+    correo_admin_dest = obtener_correo_admin_destino()
+    with st.container(key="panel_cli_contacto"):
+        panel_cab(
+            "Contactar al administrador",
+            f"Envía un correo desde {esc(correo_cli_actual or 'tu correo registrado')} hacia {esc(correo_admin_dest)}.",
+        )
+        opts_proy = {entero(r["id_proyecto"]): limpio(r["nombre_proyecto"]) for r in p.to_dict("records") if entero(r["id_proyecto"]) is not None}
+        sel_p = st.selectbox("Proyecto relacionado (opcional)", options=[None] + list(opts_proy.keys()),
+                             format_func=lambda x: "General" if x is None else opts_proy.get(x, str(x)),
+                             key="msg_proy")
+        asunto_m = st.text_input("Asunto *", key="msg_asunto", placeholder="Ej: Consulta sobre avance o reunión")
+        cuerpo_m = st.text_area("Mensaje *", key="msg_cuerpo", height=84, placeholder="Escribe tu mensaje para el administrador")
+
+        if st.button("Enviar correo al administrador", type="primary", icon=":material/send:", key="btn_enviar_msg"):
+            if not (asunto_m or "").strip() or not (cuerpo_m or "").strip():
+                ss["resultado_msg"] = ("error", "Completa el asunto y el mensaje antes de enviar.", None)
+            else:
+                proy_nom = opts_proy.get(entero(sel_p)) if sel_p is not None else None
+                enviado_smtp, info_smtp = enviar_correo_cliente_a_admin(u, asunto_m.strip(), cuerpo_m.strip(), proy_nom)
+                try:
+                    sb().table("mensaje_contacto").insert({
+                        "id_cliente": entero(u.get("id_cliente")),
+                        "id_proyecto": entero(sel_p),
+                        "asunto": asunto_m.strip(),
+                        "mensaje": cuerpo_m.strip(),
+                        "estado_envio": "Enviado" if enviado_smtp else "Pendiente correo",
+                    }).execute()
+                except Exception:  # noqa: BLE001
+                    pass
+
+                subj_enc = urllib.parse.quote(f"[Analítica Soluciones] {asunto_m.strip()}")
+                body_enc = urllib.parse.quote(
+                    f"De: {limpio(u.get('nombre_cliente')) or ''} ({correo_cli_actual})\n"
+                    f"Proyecto: {proy_nom or 'General'}\n\n{cuerpo_m.strip()}"
+                )
+                mailto_url = f"mailto:{correo_admin_dest}?subject={subj_enc}&body={body_enc}"
+
+                for k in ("msg_asunto", "msg_cuerpo"):
+                    ss.pop(k, None)
+
+                if enviado_smtp:
+                    ss["resultado_msg"] = ("ok", info_smtp, None)
+                else:
+                    ss["resultado_msg"] = (
+                        "ok",
+                        f"Mensaje registrado para {correo_admin_dest}. Haz clic en el botón inferior para abrirlo en tu correo ({correo_cli_actual}) y enviarlo directamente.",
+                        mailto_url,
+                    )
+            st.rerun()
+
+        rm = ss.get("resultado_msg")
+        if rm:
+            banner("Contacto", rm[1], "ok" if rm[0] == "ok" else "error")
+            if len(rm) > 2 and rm[2]:
+                st.link_button("Abrir en mi cliente de correo (Gmail / Outlook)", rm[2], icon=":material/mail:")
+    pie_admin()
+
+
+def guardar_perfil():
+    s = ss
+    u = s["usuario"]
+    err: dict[str, str] = {}
+    if not (s.get("pf_nombre") or "").strip():
+        err["pf_nombre"] = "Ingresa tu nombre."
+    if not valida_correo(s.get("pf_correo", "")):
+        err["pf_correo"] = "Ingresa un correo electrónico válido."
+    if s.get("pf_tel") and not valida_telefono(s["pf_tel"]):
+        err["pf_tel"] = "Ingresa un teléfono válido."
+    s["errores"] = err
+    if err:
+        s["resultado_pf"] = None
+        return
+    cambios = {
+        "nombre_cliente": s["pf_nombre"].strip(),
+        "correo_cliente": s["pf_correo"].strip(),
+        "telefono_cliente": (s.get("pf_tel") or "").strip() or None,
+        "nombre_empresa": (s.get("pf_empresa") or "").strip() or None,
+        "region_cliente": s.get("pf_region"),
+        "comuna_cliente": s.get("pf_comuna"),
+    }
+    try:
+        sb().table("cliente").update(cambios).eq("id_cliente", entero(u["id_cliente"])).execute()
+        s["usuario"] = {**u, **cambios}
+        s["resultado_pf"] = ("ok", "Tus datos se guardaron correctamente.")
+    except Exception as e:  # noqa: BLE001
+        s["resultado_pf"] = ("error", f"No se pudieron guardar tus datos: {e}")
+
+
+def al_cambiar_region_perfil():
+    ss["pf_comuna"] = None
+
+
+def pg_cliente_perfil():
+    u = cabecera_cliente()
+    err = ss.setdefault("errores", {})
+    res = ss.get("resultado_pf")
+    st.markdown(css_errores(err), unsafe_allow_html=True)
+
+    if err:
+        banner("Mi perfil", "Revisa los campos nuevamente: hay datos incorrectos o campos sin completar.", "error")
+    elif res:
+        banner("Mi perfil", res[1], "ok" if res[0] == "ok" else "error")
+    else:
+        banner("Mi perfil", "Mantén tus datos de contacto actualizados.")
+
+    iniciales = {
+        "pf_nombre": u.get("nombre_cliente"),
+        "pf_correo": u.get("correo_cliente"),
+        "pf_tel": u.get("telefono_cliente"),
+        "pf_empresa": u.get("nombre_empresa"),
+        "pf_region": u.get("region_cliente"),
+        "pf_comuna": u.get("comuna_cliente"),
+    }
+    for k, v in iniciales.items():
+        if k not in ss:
+            ss[k] = limpio(v) or ("" if k not in ("pf_region", "pf_comuna") else None)
+    if ss.get("pf_region") not in REGIONES:
+        ss["pf_region"] = None
+
+    with st.container(key="panel_perfil"):
+        rut_pf = limpio(u.get("rut")) or str(entero(u.get("id_cliente")) or "—")
+        tipo_lbl = "Empresa" if limpio(u.get("nombre_empresa")) else "Particular"
+        md(f'<div class="form-head"><div><div class="form-title">Datos personales</div>'
+           f'<div class="form-sub">RUT de acceso: <b>{esc(rut_pf)}</b> · {tipo_lbl}</div></div>'
+           '<div class="form-req">* Campos obligatorios</div></div>')
+        a, b = st.columns(2)
+        with a:
+            st.text_input("Nombre *", key="pf_nombre")
+            mensaje_error("pf_nombre")
+        with b:
+            st.text_input("Correo electrónico *", key="pf_correo")
+            mensaje_error("pf_correo")
+        a, b = st.columns(2)
+        with a:
+            st.text_input("Teléfono", key="pf_tel")
+            mensaje_error("pf_tel")
+        with b:
+            st.text_input("Nombre de la empresa (opcional)", key="pf_empresa")
+        a, b = st.columns(2)
+        with a:
+            reg_pf = st.selectbox(
+                "Región", REGIONES, key="pf_region", index=None,
+                placeholder="Selecciona una región", on_change=al_cambiar_region_perfil,
+            )
+        with b:
+            com_pf_opts = COMUNAS_POR_REGION.get(reg_pf, []) if reg_pf else []
+            if ss.get("pf_comuna") not in com_pf_opts:
+                ss["pf_comuna"] = None
+            st.selectbox(
+                "Comuna", com_pf_opts, key="pf_comuna", index=None,
+                placeholder="Selecciona una comuna" if reg_pf else "Selecciona una región primero",
+                disabled=not bool(reg_pf),
+            )
+
+        md('<div class="divisor"></div>')
+        h, b1 = st.columns([8, 2], vertical_alignment="center")
+        with h:
+            md('<div class="form-hint">Revisa la información antes de guardar los cambios.</div>')
+        with b1:
+            st.button("Guardar cambios", type="primary", icon=":material/check:", key="btn_guardar_pf",
+                      use_container_width=True, on_click=guardar_perfil)
+    pie_admin()
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  EJECUCIÓN
+# ══════════════════════════════════════════════════════════════════════
+st.markdown(CSS, unsafe_allow_html=True)
+
+pantalla = ss["pantalla"]
+rol = ss["rol"]
+
+if pantalla in PAGINAS_ADMIN and rol != "admin":
+    pantalla = ss["pantalla"] = "inicio"
+elif pantalla in PAGINAS_CLIENTE and rol != "cliente":
+    pantalla = ss["pantalla"] = "inicio"
+
+if pantalla == "inicio":
+    pg_inicio()
+elif pantalla == "login_cliente":
+    pg_login("cliente")
+elif pantalla == "login_admin":
+    pg_login("admin")
+elif pantalla in PAGINAS_ADMIN:
+    sidebar_admin()
+    avisos_db()
+    {
+        "dashboard": pg_dashboard,
+        "registrar": pg_registrar,
+        "planillas": pg_planillas,
+        "proyectos": pg_proyectos,
+        "clientes": pg_clientes,
+        "tutorias": pg_tutorias,
+        "personal": pg_personal,
+        "calendario": pg_calendario,
+        "informes": pg_informes,
+    }[pantalla]()
+elif pantalla == "cliente_inicio":
+    avisos_db()
+    pg_cliente_inicio()
+elif pantalla == "cliente_perfil":
+    avisos_db()
+    pg_cliente_perfil()
+else:
+    ss["pantalla"] = "inicio"
+    st.rerun()
