@@ -1085,20 +1085,51 @@ CSS = """
 [data-testid="stSidebarHeader"], [data-testid="stSidebarCollapseButton"],
 [data-testid="collapsedControl"], [data-testid="stSidebarCollapsedControl"] { display: none !important; }
 [data-testid="stSidebarContent"] { padding: 28px 20px; }
-[data-testid="stSidebarUserContent"] { padding: 0 !important; }
-[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 6px; }
+[data-testid="stSidebarUserContent"] { padding: 0 !important; width: 100% !important; }
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 6px; align-items: stretch !important; }
 [data-testid="stSidebar"] [data-testid="stImage"] { display: flex; justify-content: center; margin-bottom: 14px; }
-.admin-id { display: flex; align-items: center; gap: 8px; padding: 0 10px; margin: 4px 0 18px; font-size: 10px; font-weight: 600; color: #131e3a; }
+.admin-id {
+    display: flex; align-items: center; justify-content: flex-start;
+    gap: 12px; width: 100%; box-sizing: border-box;
+    padding: 0 12px; margin: 4px 0 14px;
+    font-size: 11px; font-weight: 700; letter-spacing: .04em; color: #131e3a;
+}
+[data-testid="stSidebar"] [data-testid="element-container"],
+[data-testid="stSidebar"] .stButton,
+[data-testid="stSidebar"] [data-testid="stBaseButton-secondary"],
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
+    width: 100% !important;
+    margin-left: 0 !important;
+    margin-right: 0 !important;
+}
 [data-testid="stSidebar"] button {
-    justify-content: flex-start !important; gap: 12px; height: 44px; min-height: 44px; width: 100%;
-    padding: 0 12px !important; border: none !important; border-radius: 12px !important; box-shadow: none !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 12px !important;
+    height: 44px; min-height: 44px; width: 100% !important;
+    padding: 0 12px !important;
+    margin: 0 !important;
+    border: none !important; border-radius: 12px !important; box-shadow: none !important;
+    text-align: left !important;
+}
+[data-testid="stSidebar"] button > div {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 12px !important;
+    width: 100% !important;
 }
 [data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] { background: #fff !important; color: #5b6472 !important; }
 [data-testid="stSidebar"] [data-testid="stBaseButton-secondary"]:hover { background: #f3f4f9 !important; color: #20243c !important; }
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: #8ea4c4 !important; color: #131e3a !important; }
-[data-testid="stSidebar"] button p { font-size: 13px !important; font-weight: 500; margin: 0; text-align: left; }
+[data-testid="stSidebar"] button p { font-size: 13px !important; font-weight: 500; margin: 0 !important; text-align: left !important; }
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] p { font-weight: 600; }
-.nota { background: #fafafd; border: 1px solid #e5e7f0; border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.nota {
+    background: #fafafd; border: 1px solid #e5e7f0; border-radius: 12px;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    margin: 14px 0; width: 100%; box-sizing: border-box;
+}
 .nota b { font-size: 12px; font-weight: 600; color: #20243c; }
 .nota span { font-size: 11px; line-height: 1.6; color: #5b6472; }
 
