@@ -495,6 +495,274 @@ def mapa_etapas() -> tuple[dict[int, tuple[str, int]], dict[str, int]]:
             por_nom[nom.strip().lower()] = ord_i
     return por_id, por_nom
 
+
+# ══════════════════════════════════════════════════════════════════════
+#  AGENDA · reparto de horas de trabajo por proyecto  (RF10 · RF11)
+#  Al registrar un proyecto se reparten sus sesiones semanales (según su
+#  «frecuencia») entre la fecha de inicio y la fecha de término, dentro del
+#  horario de trabajo. Cada sesión BLOQUEA ese horario para los demás
+#  proyectos; las tutorías tienen prioridad y los bloqueos personales
+#  (vacaciones, etc.) también se respetan.
+# ══════════════════════════════════════════════════════════════════════
+DURACION_SESION_MIN = 120   # minutos por sesión de trabajo (el esquema no guarda duración por proyecto)
+SESIONES_MAX_SEMANA = 7
+PASO_MIN = 30               # los inicios de sesión se prueban cada 30 minutos
+ESTADOS_SESION_OCUPAN = ("programada", "realizada")
+
+
+def hoy_agenda() -> date:
+    """Fecha de hoy en Chile (el servidor suele estar en UTC)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Santiago")).date()
+    except Exception:  # noqa: BLE001  (p. ej. Windows sin tzdata)
+        return date.today()
+
+
+def codigo_proyecto(idp) -> str:
+    return f"NX-{int(idp):03d}"
+
+
+def _fecha_ag(v):
+    v = limpio(v)
+    if v is None:
+        return None
+    d = pd.to_datetime(v, errors="coerce")
+    return None if pd.isna(d) else d.date()
+
+
+def _min_ag(v):
+    """'09:30:00' / '09:30' / time -> minutos desde medianoche."""
+    v = limpio(v)
+    if v is None:
+        return None
+    try:
+        h, m = str(v)[:5].split(":")
+        return int(h) * 60 + int(m)
+    except ValueError:
+        return None
+
+
+def _hora_sql(m: int) -> str:
+    return f"{m // 60:02d}:{m % 60:02d}:00"
+
+
+def _leer(tabla: str, col: str | None = None, vals=None, col_fecha: str | None = None,
+          desde: date | None = None, hasta: date | None = None, orden: str | None = None) -> list[dict]:
+    """Lee una tabla completa, sin caché, paginando de a 1000 filas (el tope de Supabase por consulta)."""
+    filas, i = [], 0
+    while True:
+        q = sb().table(tabla).select("*")
+        if col is not None:
+            q = q.in_(col, list(vals))
+        if col_fecha is not None:
+            if desde is not None:
+                q = q.gte(col_fecha, desde.isoformat())
+            if hasta is not None:
+                q = q.lte(col_fecha, hasta.isoformat())
+        if orden is not None:
+            q = q.order(orden)
+        lote = q.range(i, i + 999).execute().data or []
+        filas += lote
+        if len(lote) < 1000:
+            return filas
+        i += 1000
+
+
+def tramos_trabajo(dia: date, horarios: list[dict]) -> list[tuple[int, int]]:
+    """Tramos (minuto inicio, minuto fin) en que se trabaja ese día, según horario_trabajo."""
+    out = []
+    for h in horarios:
+        if h.get("activo") is False:
+            continue
+        if entero(h.get("dia_semana")) != dia.isoweekday():
+            continue
+        vd, vh = _fecha_ag(h.get("vigente_desde")), _fecha_ag(h.get("vigente_hasta"))
+        if (vd and dia < vd) or (vh and dia > vh):
+            continue
+        a, z = _min_ag(h.get("hora_inicio")), _min_ag(h.get("hora_fin"))
+        if a is not None and z is not None and z > a:
+            out.append((a, z))
+    return sorted(out)
+
+
+def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesiones) -> dict:
+    """Mapa fecha -> [(min_ini, min_fin)] con todo lo que ya está ocupado entre «desde» y «hasta»:
+    bloqueos personales, tutorías (se calculan desde sus horarios semanales) y sesiones de otros proyectos."""
+    ocu: dict[date, list[tuple[int, int]]] = {}
+
+    def marcar(d, a, z):
+        ocu.setdefault(d, []).append((a, z))
+
+    def dias(ini, fin):
+        d, tope = max(ini, desde), min(fin, hasta)
+        while d <= tope:
+            yield d
+            d += timedelta(days=1)
+
+    for b in bloqueos:
+        bi = _fecha_ag(b.get("fecha_inicio"))
+        if bi is None:
+            continue
+        bf = _fecha_ag(b.get("fecha_fin")) or bi
+        a, z = _min_ag(b.get("hora_inicio")), _min_ag(b.get("hora_fin"))
+        if a is None or z is None:
+            a, z = 0, 1440          # sin horas = día completo (vacaciones)
+        for d in dias(bi, bf):
+            marcar(d, a, z)
+
+    rango = {}
+    for t in tutorias:
+        idt, ti, tf = entero(t.get("id_tutoria")), _fecha_ag(t.get("fecha_inicio")), _fecha_ag(t.get("fecha_fin"))
+        if idt is not None and ti and tf:
+            rango[idt] = (ti, tf)
+    for h in tut_horarios:
+        idt = entero(h.get("id_tutoria"))
+        ds, a, z = entero(h.get("dia_semana")), _min_ag(h.get("hora_inicio")), _min_ag(h.get("hora_fin"))
+        if idt not in rango or ds is None or a is None or z is None:
+            continue
+        wd = dia_a_weekday(ds)
+        for d in dias(*rango[idt]):
+            if d.weekday() == wd:
+                marcar(d, a, z)
+
+    for s in sesiones:
+        if (limpio(s.get("estado_sesion")) or "programada") not in ESTADOS_SESION_OCUPAN:
+            continue
+        d, a, z = _fecha_ag(s.get("fecha_sesion")), _min_ag(s.get("hora_inicio")), _min_ag(s.get("hora_fin"))
+        if d and desde <= d <= hasta and a is not None and z is not None:
+            marcar(d, a, z)
+    return ocu
+
+
+def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
+    """Primer hueco de «dur» minutos dentro del horario de trabajo y sin choques; None si no hay."""
+    for a, z in tramos_trabajo(dia, horarios):
+        m = a
+        while m + dur <= z:
+            if not any(m < y and m + dur > x for x, y in ocu.get(dia, [])):
+                return m, m + dur
+            m += PASO_MIN
+    return None
+
+
+def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: int = DURACION_SESION_MIN):
+    """Reparte las sesiones de un proyecto semana a semana hasta su fecha de término.
+    Devuelve (filas_para_sesion_programada, cantidad_esperada) y reserva el horario en «ocu»."""
+    inicio = max(_fecha_ag(p.get("fecha_inicio")) or hoy, hoy)
+    fin = _fecha_ag(p.get("fecha_termino_estimada"))
+    if fin is None or fin < inicio:
+        return [], 0
+    freq = min(max(entero(p.get("frecuencia")) or 1, 1), SESIONES_MAX_SEMANA)
+    idp = entero(p.get("id_proyecto"))
+    nuevas, esperadas = [], 0
+    semana = inicio
+    while semana <= fin:
+        n_dias = min(7, (fin - semana).days + 1)
+        cuota = freq if n_dias == 7 else min(freq, max(1, round(freq * n_dias / 7)))
+        esperadas += cuota
+        usados: set = set()
+        for k in range(cuota):
+            arranque = (k * 7) // freq            # separa las sesiones dentro de la semana
+            for j in range(n_dias):
+                dia = semana + timedelta(days=(arranque + j) % n_dias)
+                if dia in usados:                 # máximo una sesión por día y proyecto
+                    continue
+                hueco = hueco_libre(dia, dur, horarios, ocu)
+                if hueco:
+                    ocu.setdefault(dia, []).append(hueco)   # bloquea ese horario para los demás proyectos
+                    usados.add(dia)
+                    nuevas.append({
+                        "id_proyecto": idp,
+                        "fecha_sesion": dia.isoformat(),
+                        "hora_inicio": _hora_sql(hueco[0]),
+                        "hora_fin": _hora_sql(hueco[1]),
+                        "estado_sesion": "programada",
+                    })
+                    break
+        semana += timedelta(days=7)
+    return nuevas, esperadas
+
+
+def agendar_proyectos(ids: list[int]):
+    """RF10 · reparte las horas de trabajo de los proyectos indicados en el calendario.
+    Devuelve (tipo, mensaje) con tipo «ok» o «aviso», o None si no había nada que agendar.
+    Nunca lanza error: si algo falla, el proyecto ya guardado no se pierde."""
+    try:
+        hoy = hoy_agenda()
+        ids = [int(i) for i in ids if entero(i) is not None]
+        if not ids:
+            return None
+        agendables, sin_fecha = [], []
+        for p in _leer("proyecto", "id_proyecto", ids):
+            raw = (limpio(p.get("estado_proyecto")) or "").strip().lower()
+            if raw == "cancelado" or norm_estado(raw) == ESTADO_TERMINADO:
+                continue                          # los terminados/cancelados no ocupan horario
+            (agendables if _fecha_ag(p.get("fecha_termino_estimada")) else sin_fecha).append(p)
+        if not agendables:
+            if sin_fecha:
+                return ("aviso", "No se repartieron horas de trabajo: falta la fecha de término estimada del proyecto.")
+            return None
+
+        horarios = _leer("horario_trabajo")
+        if not [h for h in horarios if h.get("activo") is not False]:
+            return ("aviso", "No se repartieron horas de trabajo: registra primero tu horario de trabajo en «Personal».")
+
+        # idempotente: si ya había sesiones futuras de estos proyectos, se rehacen
+        sb().table("sesion_programada").delete().in_("id_proyecto", ids) \
+            .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
+
+        orden_prio = {"alta": 0, "media": 1, "baja": 2}
+        agendables.sort(key=lambda p: (
+            orden_prio.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 1),
+            -(entero(p.get("puntaje_prioridad")) or 0),
+            _fecha_ag(p.get("fecha_termino_estimada")),
+        ))
+        hasta = max(_fecha_ag(p.get("fecha_termino_estimada")) for p in agendables)
+        ocu = ocupacion(
+            hoy, hasta,
+            _leer("bloqueo_horario"), _leer("tutoria"), _leer("tutoria_horario"),
+            _leer("sesion_programada", col_fecha="fecha_sesion", desde=hoy, hasta=hasta, orden="id_sesion"),
+        )
+
+        filas, esperadas = [], 0
+        for p in agendables:
+            nuevas, esp = repartir_proyecto(p, horarios, ocu, hoy)
+            filas += nuevas
+            esperadas += esp
+        for i in range(0, len(filas), 200):
+            sb().table("sesion_programada").insert(filas[i:i + 200]).execute()
+        invalidar()
+
+        if esperadas == 0:
+            return ("aviso", "No se repartieron horas: la fecha de término ya pasó.")
+        faltan = esperadas - len(filas)
+        txt = (f"Se repartieron {len(filas)} sesiones de {DURACION_SESION_MIN / 60:g} h en el calendario "
+               f"hasta la fecha de término.")
+        if faltan > 0:
+            txt += f" {faltan} sesiones no encontraron un horario libre; revisa tu horario de trabajo."
+        if sin_fecha:
+            txt += f" {len(sin_fecha)} proyecto(s) sin fecha de término no se agendaron."
+        return ("ok" if faltan == 0 and not sin_fecha else "aviso", txt)
+    except Exception as e:  # noqa: BLE001
+        return ("aviso", f"No se pudieron repartir las horas en el calendario: {e}")
+
+
+def sesiones_mes(anio: int, mes: int) -> list[dict]:
+    """Sesiones de trabajo de un mes (con caché, que invalidar() limpia)."""
+    clave = ("sesion_programada_mes", anio, mes)
+    cache = ss.setdefault("_cache", {})
+    if clave not in cache:
+        try:
+            ini = date(anio, mes, 1)
+            fin = date(anio, mes, calendar.monthrange(anio, mes)[1])
+            cache[clave] = _leer("sesion_programada", col_fecha="fecha_sesion", desde=ini, hasta=fin, orden="id_sesion")
+        except Exception as e:  # noqa: BLE001
+            ss.setdefault("_errores_db", {})["sesion_programada"] = str(e)
+            cache[clave] = []
+    return cache[clave]
+
+
 def leer_clientes_sheets() -> pd.DataFrame:
     sheet_id = st.secrets.get("SHEET_CLIENTES_ID", "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg").strip()
     url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
@@ -740,7 +1008,28 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
             })
             cur += timedelta(days=1)
 
+    # RF11: sesiones de trabajo repartidas por proyecto, con su id y nombre
     proy = consulta("proyecto")
+    nombres_proy = {entero(p.get("id_proyecto")): limpio(p.get("nombre_proyecto")) or "Proyecto"
+                    for p in proy.to_dict("records") if entero(p.get("id_proyecto")) is not None}
+    for s in sesiones_mes(anio, mes):
+        if (limpio(s.get("estado_sesion")) or "programada") == "cancelada":
+            continue
+        idp = entero(s.get("id_proyecto"))
+        fch = pd.to_datetime(s.get("fecha_sesion"), errors="coerce")
+        if idp is None or pd.isna(fch) or not (mes_ini <= fch.date() <= mes_fin):
+            continue
+        cod = codigo_proyecto(idp)
+        filas.append({
+            "fecha": pd.Timestamp(fch.date()),
+            "hora_inicio": hora_txt(s.get("hora_inicio")),
+            "hora_fin": hora_txt(s.get("hora_fin")),
+            "titulo": f"{cod} · {nombres_proy.get(idp, 'Proyecto')}",
+            "categoria": "Sesión de trabajo",
+            "detalle": "Pendiente de reprogramar" if s.get("estado_sesion") == "pendiente_reprogramacion"
+                       else f"Proyecto {cod}",
+        })
+
     for p in proy.to_dict("records"):
         nom_p = limpio(p.get("nombre_proyecto")) or "Proyecto"
         fi = pd.to_datetime(p.get("fecha_inicio"), errors="coerce")
@@ -1581,9 +1870,14 @@ def registrar_proyecto():
                     sb().table("proyecto_etapa").insert(filas_et).execute()
                 except Exception:  # noqa: BLE001
                     pass
+        # RF10: repartir las horas de trabajo del proyecto en el calendario
+        agenda = agendar_proyectos([nuevo_id_proy]) if nuevo_id_proy is not None else None
         invalidar()
         limpiar_registro()
-        s["resultado"] = ("ok", "El proyecto se registró correctamente.")
+        texto_ok = "El proyecto se registró correctamente."
+        if agenda:
+            texto_ok += " " + agenda[1]
+        s["resultado"] = ("aviso" if agenda and agenda[0] == "aviso" else "ok", texto_ok)
     except Exception as e:  # noqa: BLE001
         s["resultado"] = ("error", f"No se pudo registrar el proyecto: {e}")
 
@@ -1597,6 +1891,8 @@ def pg_registrar():
         banner("Registrar proyecto", "Revisa los campos nuevamente: hay datos incorrectos o campos sin completar.", "error")
     elif res and res[0] == "ok":
         banner("Registrar proyecto", res[1], "ok")
+    elif res and res[0] == "aviso":      # el proyecto se guardó, pero el calendario necesita atención
+        banner("Registrar proyecto", res[1])
     elif res and res[0] == "error":
         banner("Registrar proyecto", res[1], "error")
     else:
@@ -1887,7 +2183,8 @@ def pg_planillas():
     if estado and estado[0] == "error":
         banner("Cargar planillas", "No se pudo cargar la planilla. Corrige los errores indicados y vuelve a intentarlo.", "error")
     elif estado and estado[0] == "ok":
-        banner("Cargar planillas", f"Planilla cargada: se importaron {estado[1]} filas en {estado[2]}.", "ok")
+        extra_ag = f" {estado[3]}" if len(estado) > 3 and estado[3] else ""
+        banner("Cargar planillas", f"Planilla cargada: se importaron {estado[1]} filas en {estado[2]}.{extra_ag}", "ok")
     else:
         banner("Cargar planillas", "Importa clientes o proyectos de forma masiva desde un archivo Excel o CSV.")
 
@@ -1942,11 +2239,15 @@ def pg_planillas():
         else:
             regs = registros_planilla(df, cfg, cfg["tabla"])
             try:
+                ids_nuevos = []
                 for i in range(0, len(regs), 100):
-                    sb().table(cfg["tabla"]).insert(regs[i:i + 100]).execute()
+                    res_ins = sb().table(cfg["tabla"]).insert(regs[i:i + 100]).execute()
+                    if cfg["tabla"] == "proyecto":
+                        ids_nuevos += [entero(r.get("id_proyecto")) for r in (res_ins.data or [])]
                 registrar_carga_log(archivo.name, destino, "completada", len(regs), [])
+                agenda = agendar_proyectos(ids_nuevos) if ids_nuevos else None   # RF10
                 invalidar()
-                ss["planilla_estado"] = ("ok", len(regs), destino)
+                ss["planilla_estado"] = ("ok", len(regs), destino, agenda[1] if agenda else "")
             except Exception as e:  # noqa: BLE001
                 msg_err = [f"Error al guardar en Supabase: {e}"]
                 registrar_carga_log(archivo.name, destino, "error", len(regs), msg_err)
@@ -2660,7 +2961,7 @@ def pg_calendario():
     ss.setdefault("cal_y", hoy.year)
     ss.setdefault("cal_m", hoy.month)
     y, m = ss["cal_y"], ss["cal_m"]
-    encabezado("Calendario", "Tutorías, bloqueos de horario e hitos de proyectos.")
+    encabezado("Calendario", "Horas de trabajo de cada proyecto (id y nombre), tutorías, bloqueos e hitos.")
 
     ev_df = eventos_calendario_df(y, m)
 
@@ -2693,7 +2994,7 @@ def pg_calendario():
                 html_cal += f'<div class="{clase}"><div class="dn">{dia.day}</div>{evs}</div>'
         md(html_cal + "</div>")
         md('<div class="ctx">Leyenda: <span class="badge b-term">Tutoría</span> '
-           '<span class="badge b-curso">Proyecto / Entrega</span> <span class="badge b-alta">Bloqueo</span></div>')
+           '<span class="badge b-curso">Sesión de proyecto / Entrega</span> <span class="badge b-alta">Bloqueo</span></div>')
 
     with st.container(key="panel_cal_lista"):
         panel_cab(f"Agenda de {MESES[m - 1]} de {y}", f"{len(ev_df)} eventos en el mes")
