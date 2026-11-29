@@ -495,6 +495,80 @@ def mapa_etapas() -> tuple[dict[int, tuple[str, int]], dict[str, int]]:
             por_nom[nom.strip().lower()] = ord_i
     return por_id, por_nom
 
+def leer_clientes_sheets() -> pd.DataFrame:
+    sheet_id = st.secrets.get("SHEET_CLIENTES_ID", "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg").strip()
+    url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
+    return pd.read_csv(url_sheet, dtype=str).fillna("")
+
+
+def leer_clientes_sheets() -> pd.DataFrame:
+    sheet_id = st.secrets.get("SHEET_CLIENTES_ID", "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg").strip()
+    url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
+    return pd.read_csv(url_sheet, dtype=str).fillna("")
+
+
+def sincronizar_clientes_sheets():
+    try:
+        df = leer_clientes_sheets()
+        if df.empty:
+            st.warning("La hoja de Google Sheets no tiene filas de clientes.")
+            return
+
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        requeridas = {"rut", "nombre_cliente", "correo_cliente"}
+        if not requeridas.issubset(set(df.columns)):
+            st.error(f"Faltan columnas obligatorias en la hoja: {', '.join(sorted(requeridas - set(df.columns)))}")
+            return
+
+        insertados = 0
+        errores = []
+
+        for idx, fila in df.iterrows():
+            rut_raw = str(fila.get("rut", "")).strip()
+            nombre = str(fila.get("nombre_cliente", "")).strip()
+            correo = str(fila.get("correo_cliente", "")).strip()
+            empresa = str(fila.get("nombre_empresa", "")).strip() or None
+            tel = str(fila.get("telefono_cliente", "")).strip() or None
+            region = str(fila.get("region_cliente", "")).strip() or None
+            comuna = str(fila.get("comuna_cliente", "")).strip() or None
+
+            if not rut_raw and not nombre and not correo:
+                continue
+
+            if not valida_rut(rut_raw):
+                errores.append(f"Fila {idx + 2}: RUT inválido ({rut_raw or 'vacío'}).")
+                continue
+            if not nombre:
+                errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
+                continue
+            if not valida_correo(correo):
+                errores.append(f"Fila {idx + 2}: correo inválido ({correo}).")
+                continue
+            if tel and not valida_telefono(tel):
+                errores.append(f"Fila {idx + 2}: teléfono inválido ({tel}).")
+                continue
+            if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
+                comuna = None
+
+            payload = {
+                "rut": norm_rut(rut_raw),
+                "nombre_cliente": nombre,
+                "nombre_empresa": empresa,
+                "correo_cliente": correo,
+                "telefono_cliente": tel,
+                "region_cliente": region,
+                "comuna_cliente": comuna,
+            }
+            sb().table("cliente").insert(payload).execute()
+            insertados += 1
+
+        if insertados > 0:
+            invalidar()
+            st.success(f"Se importaron {insertados} cliente(s) desde Google Sheets.")
+        if errores:
+            st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo sincronizar desde Google Sheets: {e}")
 
 def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, etapas_id: dict) -> tuple[str, float, pd.DataFrame]:
     total_etapas = max(len(etapas_id), len(ETAPAS_PROYECTO))
@@ -2250,8 +2324,7 @@ def pg_clientes():
             st.text_input("Teléfono", key="nc_tel", placeholder="+56 9 1234 5678")
             mensaje_error("nc_tel")
 
-        st.text_input("Nombre de la empresa (opcional)", key="nc_empresa",
-                      placeholder="Déjalo en blanco si es cliente particular")
+        st.text_input("Nombre de la empresa *", key="nc_empresa", placeholder="Nombre de la empresa")
 
         reg_col, com_col = st.columns(2)
         with reg_col:
@@ -2268,10 +2341,11 @@ def pg_clientes():
             )
         st.button("Registrar cliente", type="primary", icon=":material/add:", on_click=registrar_cliente, key="btn_reg_cli")
 
+    if st.button("Sincronizar desde Google Sheets", type="primary", icon=":material/sync:", key="btn_sync_sheets_cli"):
+        sincronizar_clientes_sheets()
+
     with st.container(key="panel_filtros_cli"):
-        a, b = st.columns([3, 1])
-        q = a.text_input("Buscar", key="fc_q", placeholder="Buscar por RUT, nombre, empresa o correo")
-        t = b.selectbox("Perfil", ["Empresa", "Particular"], key="fc_tipo", index=None, placeholder="Todos")
+        q = st.text_input("Buscar", key="fc_q", placeholder="Buscar por RUT, nombre, empresa o correo")
         st.button("Limpiar filtros", key="fc_limpiar", on_click=limpiar_filtros, args=("fc_",))
     v = c
     if q:
@@ -2281,10 +2355,6 @@ def pg_clientes():
             + v["nombre_empresa"].fillna("") + " " + v["correo_cliente"].fillna("")
         ).str.lower()
         v = v[txt.str.contains(pat, regex=False)]
-    if t == "Empresa":
-        v = v[v["nombre_empresa"].map(lambda x: bool(limpio(x)))]
-    elif t == "Particular":
-        v = v[v["nombre_empresa"].map(lambda x: not bool(limpio(x)))]
     with st.container(key="panel_lista_cli"):
         panel_cab("Listado de clientes", f"{len(v)} de {len(c)} clientes")
         lista_clientes_html(v, conteo)
