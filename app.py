@@ -1774,8 +1774,17 @@ CAMPOS_REGISTRO = [
 
 
 def limpiar_registro():
-    for k in CAMPOS_REGISTRO:
-        ss.pop(k, None)
+    """Deja el formulario en blanco para registrar otro proyecto desde cero.
+    Se ASIGNA el valor vacío a cada campo (en vez de borrar la clave): así Streamlit
+    también vacía lo que se ve en pantalla, no solo su estado interno."""
+    for k in ("f_nombre", "f_objetivo", "f_presupuesto"):          # cuadros de texto
+        ss[k] = ""
+    for k in ("f_cliente", "f_prioridad", "f_frecuencia", "f_origen", "f_impacto",
+              "f_urgencia", "f_factibilidad", "f_estado", "f_termino"):  # listas y fecha sin valor
+        ss[k] = None
+    ss["f_tipo"] = TIPOS_PROYECTO[0]                               # listas con valor inicial
+    ss["f_etapa_ini"] = ETAPAS_PROYECTO[0][1]
+    ss["f_inicio"] = date.today()                                  # fecha de inicio vuelve a hoy
 
 
 def cancelar_registro():
