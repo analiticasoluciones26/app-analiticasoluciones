@@ -7,7 +7,7 @@ Estructura esperada:
     app.py
     requirements.txt
     .streamlit/secrets.toml     (SUPABASE_URL, SUPABASE_KEY, opcional SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS)
-    assets/logo.png
+    assets/logoAS.png
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from supabase import Client, create_client
 #  CONFIGURACIÓN  (alineada con el esquema real de Supabase)
 # ══════════════════════════════════════════════════════════════════════
 BASE_DIR = Path(__file__).parent
-LOGO_PATH = BASE_DIR / "assets" / "logo.png"
+LOGO_PATH = BASE_DIR / "assets" / "logoAS.png"
 
 ESTADO_POR_INICIAR = "pausado"
 ESTADO_EN_CURSO = "activo"
