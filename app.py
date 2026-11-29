@@ -1883,10 +1883,11 @@ def registrar_proyecto():
         agenda = agendar_proyectos([nuevo_id_proy]) if nuevo_id_proy is not None else None
         invalidar()
         limpiar_registro()
+        # el proyecto YA está guardado: el mensaje es siempre verde; la nota del calendario va dentro
         texto_ok = "El proyecto se registró correctamente."
         if agenda:
-            texto_ok += " " + agenda[1]
-        s["resultado"] = ("aviso" if agenda and agenda[0] == "aviso" else "ok", texto_ok)
+            texto_ok += " Calendario: " + agenda[1]
+        s["resultado"] = ("ok", texto_ok)
     except Exception as e:  # noqa: BLE001
         s["resultado"] = ("error", f"No se pudo registrar el proyecto: {e}")
 
@@ -1900,8 +1901,6 @@ def pg_registrar():
         banner("Registrar proyecto", "Revisa los campos nuevamente: hay datos incorrectos o campos sin completar.", "error")
     elif res and res[0] == "ok":
         banner("Registrar proyecto", res[1], "ok")
-    elif res and res[0] == "aviso":      # el proyecto se guardó, pero el calendario necesita atención
-        banner("Registrar proyecto", res[1])
     elif res and res[0] == "error":
         banner("Registrar proyecto", res[1], "error")
     else:
