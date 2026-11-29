@@ -520,7 +520,7 @@ def sincronizar_clientes_sheets():
             st.error(f"Faltan columnas obligatorias en la hoja: {', '.join(sorted(requeridas - set(df.columns)))}")
             return
 
-        insertados = 0
+        procesados = 0
         errores = []
 
         for idx, fila in df.iterrows():
@@ -559,12 +559,12 @@ def sincronizar_clientes_sheets():
                 "region_cliente": region,
                 "comuna_cliente": comuna,
             }
-            sb().table("cliente").insert(payload).execute()
-            insertados += 1
+            sb().table("cliente").upsert(payload, on_conflict="rut").execute()
+            procesados += 1
 
-        if insertados > 0:
+        if procesados > 0:
             invalidar()
-            st.success(f"Se importaron {insertados} cliente(s) desde Google Sheets.")
+            st.success(f"Se sincronizaron {procesados} cliente(s) desde Google Sheets.")
         if errores:
             st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
     except Exception as e:  # noqa: BLE001
