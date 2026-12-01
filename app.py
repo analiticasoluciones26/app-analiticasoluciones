@@ -383,6 +383,26 @@ def solo_8_o_9_numeros(s: str | None) -> str | None:
 
 
 def formatear_rut_sin_dv(s: str | None) -> str:
+    """Formatea 8 o 9 números tomando el último número como dígito verificador (sin validar)."""
+    numeros = re.sub(r"\D", "", (s or "").strip().upper())
+    if len(numeros) in (8, 9):
+        cuerpo, dv = numeros[:-1], numeros[-1]
+        cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
+        return f"{cuerpo_fmt}-{dv}"
+    return (s or "").strip()
+
+
+def limpia_rut_cmp(s: str | None) -> str:
+    """Normaliza un RUT para comparación devolviendo los 8 o 9 números sin puntos ni guion."""
+    txt = (s or "").strip().upper()
+    if "-" in txt:
+        cuerpo_parte, dv_parte = txt.split("-", 1)
+        cuerpo_num = re.sub(r"\D", "", cuerpo_parte)
+        dv_num = re.sub(r"\D", "", dv_parte)[:1]
+        return f"{cuerpo_num}{dv_num}"
+    return re.sub(r"\D", "", txt)
+    
+def formatear_rut_sin_dv(s: str | None) -> str:
     """Formatea un RUT de 8 o 9 números con puntos y guion sin validar verificador."""
     txt = (s or "").strip().upper()
     numeros = re.sub(r"\D", "", txt)
