@@ -188,6 +188,7 @@ def dia_a_weekday(ds: int) -> int:
         return ds - 1
     return ds % 7
 
+
 NAVY = "#131e3a"
 AMARILLO = "#f2d900"
 C_EN_CURSO = "#405474"
@@ -369,30 +370,43 @@ def norm_rut(s: str | None) -> str:
     return f"{cuerpo_fmt}-{dv}"
 
 
-def limpia_rut_cmp(s: str | None) -> str:
+def limpia_rut_admin(s: str | None) -> str:
     return re.sub(r"[^0-9kK]", "", (s or "").strip().upper())
 
 
-def valida_rut(s: str | None) -> bool:
-    raw = limpia_rut_cmp(s)
-    if len(raw) < 2:
-        return False
-    cuerpo, dv = raw[:-1], raw[-1]
-    if not cuerpo.isdigit():
-        return False
-    suma, mult = 0, 2
-    for ch in reversed(cuerpo):
-        suma += int(ch) * mult
-        mult = 2 if mult == 7 else mult + 1
-    resto = 11 - (suma % 11)
-    dv_calc = "0" if resto == 11 else "K" if resto == 10 else str(resto)
-    return dv == dv_calc
+def solo_8_o_9_numeros(s: str | None) -> str | None:
+    """Devuelve la cadena si contiene exactamente 8 o 9 números; si no, None."""
+    txt = (s or "").strip()
+    if re.fullmatch(r"\d{8,9}", txt):
+        return txt
+    return None
 
 
-def tiene_puntos_y_guion(s: str | None) -> bool:
-    """Exige explícitamente formato con puntos y guion (ej: 12.345.678-9)."""
+def formatear_rut_sin_dv(s: str | None) -> str:
+    """Formatea un RUT de 8 o 9 números con puntos y guion sin validar verificador."""
     txt = (s or "").strip().upper()
-    return bool(re.fullmatch(r"\d{1,2}\.\d{3}\.\d{3}-[0-9K]", txt))
+    numeros = re.sub(r"\D", "", txt)
+    if len(numeros) in (8, 9):
+        cuerpo_fmt = f"{int(numeros):,}".replace(",", ".")
+        return f"{cuerpo_fmt}-0"
+    if len(numeros) > 9:
+        cuerpo, extra = numeros[:9], numeros[9]
+        cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
+        return f"{cuerpo_fmt}-{extra}"
+    return txt
+
+
+def limpia_rut_cmp(s: str | None) -> str:
+    """Normaliza un RUT de cliente para comparación ignorando puntos, guion y verificador."""
+    txt = (s or "").strip().upper()
+    if "-" in txt:
+        txt = txt.split("-", 1)[0]
+    numeros = re.sub(r"\D", "", txt)
+    if len(numeros) in (8, 9):
+        return numeros
+    if len(numeros) > 9:
+        return numeros[:9]
+    return numeros
 
 
 def norm_estado(v) -> str:
@@ -498,15 +512,10 @@ def mapa_etapas() -> tuple[dict[int, tuple[str, int]], dict[str, int]]:
 
 # ══════════════════════════════════════════════════════════════════════
 #  AGENDA · reparto de horas de trabajo por proyecto  (RF10 · RF11)
-#  Al registrar un proyecto se reparten sus sesiones semanales (según su
-#  «frecuencia») entre la fecha de inicio y la fecha de término, dentro del
-#  horario de trabajo. Cada sesión BLOQUEA ese horario para los demás
-#  proyectos; las tutorías tienen prioridad y los bloqueos personales
-#  (vacaciones, etc.) también se respetan.
 # ══════════════════════════════════════════════════════════════════════
-DURACION_SESION_MIN = 120   # minutos por sesión de trabajo (el esquema no guarda duración por proyecto)
+DURACION_SESION_MIN = 120
 SESIONES_MAX_SEMANA = 7
-PASO_MIN = 30               # los inicios de sesión se prueban cada 30 minutos
+PASO_MIN = 30
 ESTADOS_SESION_OCUPAN = ("programada", "realizada")
 
 
@@ -515,7 +524,7 @@ def hoy_agenda() -> date:
     try:
         from zoneinfo import ZoneInfo
         return datetime.now(ZoneInfo("America/Santiago")).date()
-    except Exception:  # noqa: BLE001  (p. ej. Windows sin tzdata)
+    except Exception:  # noqa: BLE001
         return date.today()
 
 
@@ -587,8 +596,7 @@ def tramos_trabajo(dia: date, horarios: list[dict]) -> list[tuple[int, int]]:
 
 
 def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesiones) -> dict:
-    """Mapa fecha -> [(min_ini, min_fin)] con todo lo que ya está ocupado entre «desde» y «hasta»:
-    bloqueos personales, tutorías (se calculan desde sus horarios semanales) y sesiones de otros proyectos."""
+    """Mapa fecha -> [(min_ini, min_fin)] con todo lo que ya está ocupado entre «desde» y «hasta»."""
     ocu: dict[date, list[tuple[int, int]]] = {}
 
     def marcar(d, a, z):
@@ -607,7 +615,7 @@ def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesion
         bf = _fecha_ag(b.get("fecha_fin")) or bi
         a, z = _min_ag(b.get("hora_inicio")), _min_ag(b.get("hora_fin"))
         if a is None or z is None:
-            a, z = 0, 1440          # sin horas = día completo (vacaciones)
+            a, z = 0, 1440
         for d in dias(bi, bf):
             marcar(d, a, z)
 
@@ -647,8 +655,7 @@ def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
 
 
 def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: int = DURACION_SESION_MIN):
-    """Reparte las sesiones de un proyecto semana a semana hasta su fecha de término.
-    Devuelve (filas_para_sesion_programada, cantidad_esperada) y reserva el horario en «ocu»."""
+    """Reparte las sesiones de un proyecto semana a semana hasta su fecha de término."""
     inicio = max(_fecha_ag(p.get("fecha_inicio")) or hoy, hoy)
     fin = _fecha_ag(p.get("fecha_termino_estimada"))
     if fin is None or fin < inicio:
@@ -663,14 +670,14 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
         esperadas += cuota
         usados: set = set()
         for k in range(cuota):
-            arranque = (k * 7) // freq            # separa las sesiones dentro de la semana
+            arranque = (k * 7) // freq
             for j in range(n_dias):
                 dia = semana + timedelta(days=(arranque + j) % n_dias)
-                if dia in usados:                 # máximo una sesión por día y proyecto
+                if dia in usados:
                     continue
                 hueco = hueco_libre(dia, dur, horarios, ocu)
                 if hueco:
-                    ocu.setdefault(dia, []).append(hueco)   # bloquea ese horario para los demás proyectos
+                    ocu.setdefault(dia, []).append(hueco)
                     usados.add(dia)
                     nuevas.append({
                         "id_proyecto": idp,
@@ -685,9 +692,7 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
 
 
 def agendar_proyectos(ids: list[int]):
-    """RF10 · reparte las horas de trabajo de los proyectos indicados en el calendario.
-    Devuelve (tipo, mensaje) con tipo «ok» o «aviso», o None si no había nada que agendar.
-    Nunca lanza error: si algo falla, el proyecto ya guardado no se pierde."""
+    """RF10 · reparte las horas de trabajo de los proyectos indicados en el calendario."""
     try:
         hoy = hoy_agenda()
         ids = [int(i) for i in ids if entero(i) is not None]
@@ -697,7 +702,7 @@ def agendar_proyectos(ids: list[int]):
         for p in _leer("proyecto", "id_proyecto", ids):
             raw = (limpio(p.get("estado_proyecto")) or "").strip().lower()
             if raw == "cancelado" or norm_estado(raw) == ESTADO_TERMINADO:
-                continue                          # los terminados/cancelados no ocupan horario
+                continue
             (agendables if _fecha_ag(p.get("fecha_termino_estimada")) else sin_fecha).append(p)
         if not agendables:
             if sin_fecha:
@@ -708,7 +713,6 @@ def agendar_proyectos(ids: list[int]):
         if not [h for h in horarios if h.get("activo") is not False]:
             return ("aviso", "No se repartieron horas de trabajo: registra primero tu horario de trabajo en «Personal».")
 
-        # idempotente: si ya había sesiones futuras de estos proyectos, se rehacen
         sb().table("sesion_programada").delete().in_("id_proyecto", ids) \
             .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
 
@@ -769,12 +773,6 @@ def leer_clientes_sheets() -> pd.DataFrame:
     return pd.read_csv(url_sheet, dtype=str).fillna("")
 
 
-def leer_clientes_sheets() -> pd.DataFrame:
-    sheet_id = st.secrets.get("SHEET_CLIENTES_ID", "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg").strip()
-    url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
-    return pd.read_csv(url_sheet, dtype=str).fillna("")
-
-
 def sincronizar_clientes_sheets():
     try:
         df = leer_clientes_sheets()
@@ -803,8 +801,9 @@ def sincronizar_clientes_sheets():
             if not rut_raw and not nombre and not correo:
                 continue
 
-            if not valida_rut(rut_raw):
-                errores.append(f"Fila {idx + 2}: RUT inválido ({rut_raw or 'vacío'}).")
+            rut_digitos = solo_7_u_8_digitos(rut_raw)
+            if not rut_digitos:
+                errores.append(f"Fila {idx + 2}: el RUT debe tener solo 7 u 8 números ({rut_raw or 'vacío'}).")
                 continue
             if not nombre:
                 errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
@@ -819,7 +818,7 @@ def sincronizar_clientes_sheets():
                 comuna = None
 
             payload = {
-                "rut": norm_rut(rut_raw),
+                "rut": formatear_rut_sin_dv(rut_digitos),
                 "nombre_cliente": nombre,
                 "nombre_empresa": empresa,
                 "correo_cliente": correo,
@@ -837,6 +836,7 @@ def sincronizar_clientes_sheets():
             st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
     except Exception as e:  # noqa: BLE001
         st.error(f"No se pudo sincronizar desde Google Sheets: {e}")
+
 
 def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, etapas_id: dict) -> tuple[str, float, pd.DataFrame]:
     total_etapas = max(len(etapas_id), len(ETAPAS_PROYECTO))
@@ -1008,7 +1008,6 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
             })
             cur += timedelta(days=1)
 
-    # RF11: sesiones de trabajo repartidas por proyecto, con su id y nombre
     proy = consulta("proyecto")
     nombres_proy = {entero(p.get("id_proyecto")): limpio(p.get("nombre_proyecto")) or "Proyecto"
                     for p in proy.to_dict("records") if entero(p.get("id_proyecto")) is not None}
@@ -1056,6 +1055,7 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
     if not filas:
         return pd.DataFrame(columns=["fecha", "hora_inicio", "hora_fin", "titulo", "categoria", "detalle"])
     return pd.DataFrame(filas)
+
 
 # ══════════════════════════════════════════════════════════════════════
 #  ESTILOS
@@ -1244,12 +1244,10 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .grande { font-size: 40px; font-weight: 600; color: #20243c; line-height: 1.1; }
 .tres { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
 
-/* Ganancias acumuladas centradas (Dashboard) */
 .st-key-panel_ganancias { margin: 12px auto !important; text-align: center; }
 .st-key-panel_ganancias .panel-h { justify-content: center; text-align: center; }
 .st-key-panel_ganancias .nota-pie { text-align: center; }
 
-/* Tarjeta detallada de proyecto + etapas (Foto 3) */
 .proy-card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .proy-code { font-size: 12px; font-weight: 600; color: #5b6472; margin-right: 8px; }
 .proy-title { font-size: 22px; font-weight: 600; color: #20243c; }
@@ -1504,12 +1502,12 @@ def resolver_correo_admin(identificador: str) -> tuple[str | None, dict]:
         mail = txt.lower()
     else:
         rut_norm = norm_rut(txt)
-        rut_cmp = limpia_rut_cmp(txt)
+        rut_cmp = limpia_rut_admin(txt)
         mail = None
         try:
             adm_rows = sb().table("administrador").select("*").execute().data or []
             for r in adm_rows:
-                r_rut = limpia_rut_cmp(r.get("rut"))
+                r_rut = limpia_rut_admin(r.get("rut"))
                 if r_rut and r_rut == rut_cmp:
                     mail = (r.get("correo") or "").strip().lower()
                     break
@@ -1546,17 +1544,16 @@ def login_admin(identificador: str, clave: str) -> bool:
 
 
 def login_cliente(rut_txt: str) -> bool:
-    """Inicia sesión de cliente exigiendo RUT con puntos y guion."""
-    txt_a = (rut_txt or "").strip()
-    if not tiene_puntos_y_guion(txt_a) or not valida_rut(txt_a):
+    """Inicia sesión de cliente aceptando solo 7 u 8 números sin validar dígito verificador."""
+    rut_buscado = solo_7_u_8_digitos(rut_txt)
+    if not rut_buscado:
         return False
-    rut_cmp = limpia_rut_cmp(txt_a)
     try:
         filas = sb().table("cliente").select("*").execute().data or []
     except Exception:  # noqa: BLE001
         return False
     for f in filas:
-        if limpia_rut_cmp(f.get("rut")) == rut_cmp:
+        if limpia_rut_cmp(f.get("rut")) == rut_buscado:
             ss["rol"], ss["usuario"] = "cliente", f
             return True
     return False
@@ -1640,7 +1637,7 @@ def pg_login(rol: str):
             md(
                 f'<div class="pres"><div class="tile">{svg("user", 26)}</div>'
                 '<span class="eb">ACCESO DE CLIENTE</span><h2>Tu espacio te espera</h2>'
-                '<p>Ingresa tu RUT con puntos y guion (ej: 12.345.678-9) para consultar tus proyectos y avances.</p></div>'
+                '<p>Ingresa tu RUT (solo 7 u 8 números) para consultar tus proyectos y avances.</p></div>'
             )
         dos_p = ":" if error else ""
         with st.form(f"form_login_{rol}"):
@@ -1655,15 +1652,15 @@ def pg_login(rol: str):
                 )
             else:
                 ident = st.text_input(
-                    f"RUT (con puntos y guion){dos_p}", key="li_correo",
-                    placeholder="Ej: 12.345.678-9",
+                    f"RUT (7 u 8 números){dos_p}", key="li_correo",
+                    placeholder="Ej: 1234567 o 12345678",
                 )
                 clave = ""
             if error:
                 texto = (
                     "RUT o contraseña inválidos. Revise sus credenciales."
                     if es_admin else
-                    "Debe ingresar un RUT válido con puntos y guion (ej: 12.345.678-9) registrado en el sistema."
+                    "Ingresa un RUT de 7 u 8 números registrado en el sistema."
                 )
                 md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto)}</span></div>')
             enviar = st.form_submit_button("Acceder a mi espacio", type="primary",
@@ -1805,17 +1802,14 @@ CAMPOS_REGISTRO = [
 
 
 def limpiar_registro():
-    """Deja el formulario en blanco para registrar otro proyecto desde cero.
-    Se ASIGNA el valor vacío a cada campo (en vez de borrar la clave): así Streamlit
-    también vacía lo que se ve en pantalla, no solo su estado interno."""
-    for k in ("f_nombre", "f_objetivo", "f_presupuesto"):          # cuadros de texto
+    for k in ("f_nombre", "f_objetivo", "f_presupuesto"):
         ss[k] = ""
     for k in ("f_cliente", "f_prioridad", "f_frecuencia", "f_origen", "f_impacto",
-              "f_urgencia", "f_factibilidad", "f_estado", "f_termino"):  # listas y fecha sin valor
+              "f_urgencia", "f_factibilidad", "f_estado", "f_termino"):
         ss[k] = None
-    ss["f_tipo"] = TIPOS_PROYECTO[0]                               # listas con valor inicial
+    ss["f_tipo"] = TIPOS_PROYECTO[0]
     ss["f_etapa_ini"] = ETAPAS_PROYECTO[0][1]
-    ss["f_inicio"] = date.today()                                  # fecha de inicio vuelve a hoy
+    ss["f_inicio"] = date.today()
 
 
 def cancelar_registro():
@@ -1910,11 +1904,9 @@ def registrar_proyecto():
                     sb().table("proyecto_etapa").insert(filas_et).execute()
                 except Exception:  # noqa: BLE001
                     pass
-        # RF10: repartir las horas de trabajo del proyecto en el calendario
         agenda = agendar_proyectos([nuevo_id_proy]) if nuevo_id_proy is not None else None
         invalidar()
         limpiar_registro()
-        # el proyecto YA está guardado: el mensaje es siempre verde; la nota del calendario va dentro
         texto_ok = "El proyecto se registró correctamente."
         if agenda:
             texto_ok += " Calendario: " + agenda[1]
@@ -2056,7 +2048,7 @@ PLANILLAS = {
 
 CLIENTES_DEMO_5 = [
     {
-        "rut": "18.452.910-3",
+        "rut": "18452910",
         "nombre_cliente": "Camila Rojas Munizaga",
         "correo_cliente": "camila.rojas@nortesur.cl",
         "nombre_empresa": "Consultora NorteSur SpA",
@@ -2065,7 +2057,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "La Serena",
     },
     {
-        "rut": "15.903.421-8",
+        "rut": "15903421",
         "nombre_cliente": "Matías Contreras Vega",
         "correo_cliente": "mcontreras@agroelqui.cl",
         "nombre_empresa": "AgroExport Elqui Ltda.",
@@ -2074,7 +2066,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Ovalle",
     },
     {
-        "rut": "19.874.205-K",
+        "rut": "19874205",
         "nombre_cliente": "Valentina Araya Pizarro",
         "correo_cliente": "valen.araya96@gmail.com",
         "nombre_empresa": "",
@@ -2083,7 +2075,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Coquimbo",
     },
     {
-        "rut": "16.320.789-1",
+        "rut": "16320789",
         "nombre_cliente": "Sebastián Herrera Soto",
         "correo_cliente": "sherrera@solucionespacifico.cl",
         "nombre_empresa": "Logística Pacífico S.A.",
@@ -2092,7 +2084,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Viña del Mar",
     },
     {
-        "rut": "20.145.632-5",
+        "rut": "20145632",
         "nombre_cliente": "Fernanda Tapia Olivares",
         "correo_cliente": "fernanda.tapia.o@gmail.com",
         "nombre_empresa": "",
@@ -2142,15 +2134,15 @@ def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
         if tabla == "cliente":
             rut_val = limpio(fila.get("rut"))
             if rut_val:
-                if not valida_rut(str(rut_val)):
-                    errores.append(f"Fila {n}: el RUT «{rut_val}» no es válido.")
+                rut_dig = solo_7_u_8_digitos(str(rut_val))
+                if not rut_dig:
+                    errores.append(f"Fila {n}: el RUT «{rut_val}» debe tener solo 7 u 8 números.")
                 else:
-                    rc = limpia_rut_cmp(str(rut_val))
-                    if rc in ruts_vistos:
+                    if rut_dig in ruts_vistos:
                         errores.append(f"Fila {n}: el RUT «{rut_val}» está duplicado en la planilla.")
-                    if rc in ruts_db:
+                    if rut_dig in ruts_db:
                         errores.append(f"Fila {n}: el RUT «{rut_val}» ya existe en la base de datos.")
-                    ruts_vistos.add(rc)
+                    ruts_vistos.add(rut_dig)
             mail_val = limpio(fila.get("correo_cliente"))
             if mail_val and not valida_correo(str(mail_val)):
                 errores.append(f"Fila {n}: el correo «{mail_val}» no es válido.")
@@ -2198,7 +2190,7 @@ def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
         if tabla == "cliente":
             r.pop("id_cliente", None)
             if r.get("rut"):
-                r["rut"] = norm_rut(r["rut"])
+                r["rut"] = formatear_rut_sin_dv(r["rut"])
         out.append(r)
     return out
 
@@ -2284,7 +2276,7 @@ def pg_planillas():
                     if cfg["tabla"] == "proyecto":
                         ids_nuevos += [entero(r.get("id_proyecto")) for r in (res_ins.data or [])]
                 registrar_carga_log(archivo.name, destino, "completada", len(regs), [])
-                agenda = agendar_proyectos(ids_nuevos) if ids_nuevos else None   # RF10
+                agenda = agendar_proyectos(ids_nuevos) if ids_nuevos else None
                 invalidar()
                 ss["planilla_estado"] = ("ok", len(regs), destino, agenda[1] if agenda else "")
             except Exception as e:  # noqa: BLE001
@@ -2296,7 +2288,7 @@ def pg_planillas():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Proyectos + Etapas visuales tipo Foto 3
+#  ADMINISTRACIÓN · Proyectos + Etapas visuales
 # ══════════════════════════════════════════════════════════════════════
 def limpiar_filtros(prefijo: str):
     for k in [k for k in ss.keys() if k.startswith(prefijo)]:
@@ -2308,7 +2300,6 @@ def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
     _, por_nom = mapa_etapas()
     try:
         if ya_completada:
-            # Desmarca desde orden_etapa hacia adelante
             ids_a_borrar = []
             for ord_i, nom_et in ETAPAS_PROYECTO:
                 if ord_i >= orden_etapa:
@@ -2318,7 +2309,6 @@ def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
                 sb().table("proyecto_etapa").delete().eq("id_proyecto", id_proy).in_("id_etapa", ids_a_borrar).execute()
             nuevo_max = orden_etapa - 1
         else:
-            # Completa todas las etapas pendientes hasta orden_etapa
             existentes_df = sb().table("proyecto_etapa").select("id_etapa").eq("id_proyecto", id_proy).execute().data or []
             existentes_ids = {entero(x.get("id_etapa")) for x in existentes_df}
             nuevas = []
@@ -2342,7 +2332,6 @@ def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
 
 
 def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
-    """Renderiza cada proyecto replicando el diseño de tarjeta y 7 etapas de la Foto 3."""
     idp = entero(r["id_proyecto"])
     et_act, av_calc, hist_et = avance_por_etapa(idp, r["estado"], pe, etapas_id)
 
@@ -2480,7 +2469,7 @@ def pg_proyectos():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Clientes (sin tipo_cliente, Región -> Comuna cascada)
+#  ADMINISTRACIÓN · Clientes (Región -> Comuna cascada)
 # ══════════════════════════════════════════════════════════════════════
 def al_cambiar_region():
     ss["nc_comuna"] = None
@@ -2489,22 +2478,26 @@ def al_cambiar_region():
 def registrar_cliente():
     s = ss
     err: dict[str, str] = {}
+    rut_nums = solo_8_o_9_numeros(s.get("nc_rut"))
+
     if not (s.get("nc_nombre") or "").strip():
         err["nc_nombre"] = "Ingresa el nombre del cliente."
-    if not (s.get("nc_rut") or "").strip() or not valida_rut(s.get("nc_rut")):
-        err["nc_rut"] = "Ingresa un RUT válido."
+    if not rut_nums:
+        err["nc_rut"] = "Ingresa solo 8 o 9 números (sin puntos, guion ni letras)."
+
     if not valida_correo(s.get("nc_correo", "")):
         err["nc_correo"] = "Ingresa un correo electrónico válido."
     if s.get("nc_tel") and not valida_telefono(s["nc_tel"]):
         err["nc_tel"] = "Ingresa un teléfono válido."
+
     s["errores"] = err
     if err:
         s["resultado_cli"] = None
         return
 
-    rut_formateado = norm_rut(s["nc_rut"])
+    rut_guardado = formatear_rut_sin_dv(rut_nums)
     payload = {
-        "rut": rut_formateado,
+        "rut": rut_guardado,
         "nombre_cliente": s["nc_nombre"].strip(),
         "nombre_empresa": (s.get("nc_empresa") or "").strip() or None,
         "correo_cliente": s["nc_correo"].strip(),
@@ -2519,96 +2512,9 @@ def registrar_cliente():
             s[k] = ""
         s["nc_region"] = None
         s["nc_comuna"] = None
-        s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_formateado}.")
+        s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_guardado}.")
     except Exception as e:  # noqa: BLE001
         s["resultado_cli"] = ("error", f"No se pudo registrar el cliente: {e}")
-
-
-def lista_clientes_html(df: pd.DataFrame, conteo: dict):
-    if df.empty:
-        md('<div class="ctx" style="padding:24px 0;text-align:center">No hay clientes para mostrar.</div>')
-        return
-    h = (
-        '<div class="lista"><div class="fila cab" style="grid-template-columns:1fr 2fr 2.1fr 1.6fr .8fr">'
-        '<div>RUT</div><div>Cliente</div><div>Contacto</div><div>Ubicación</div><div>Proyectos</div></div>'
-    )
-    for r in df.to_dict("records"):
-        idc = entero(r["id_cliente"])
-        rut_txt = limpio(r.get("rut")) or (str(idc) if idc is not None else "—")
-        emp_nom = limpio(r.get("nombre_empresa"))
-        nombre = emp_nom or limpio(r.get("nombre_cliente")) or "—"
-        sub = f'Contacto: {esc(limpio(r.get("nombre_cliente")))}' if emp_nom and limpio(r.get("nombre_cliente")) else ""
-        ubic = ", ".join(x for x in (limpio(r.get("comuna_cliente")), limpio(r.get("region_cliente"))) if x) or "—"
-        h += (
-            f'<div class="fila" style="grid-template-columns:1fr 2fr 2.1fr 1.6fr .8fr">'
-            f'<div><b>{esc(rut_txt)}</b></div>'
-            f'<div><div class="nom">{esc(nombre)}</div><div class="sub">{sub}</div></div>'
-            f'<div>{esc(limpio(r.get("correo_cliente")) or "—")}<div class="sub">{esc(limpio(r.get("telefono_cliente")) or "")}</div></div>'
-            f'<div>{esc(ubic)}</div><div>{conteo.get(idc, 0)}</div></div>'
-        )
-    md(h + "</div>")
-
-
-def pg_clientes():
-    c = consulta("cliente")
-    p = consulta("proyecto")
-    conteo = p["id_cliente"].map(entero).dropna().value_counts().to_dict()
-    encabezado("Clientes", "Consulta a tus clientes y registra nuevos accesos al portal.")
-
-    r = ss.get("resultado_cli")
-    if r:
-        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else "error")
-
-    with st.expander("Registrar cliente", expanded=bool(ss.get("errores"))):
-        err = ss.get("errores", {})
-        st.markdown(css_errores(err), unsafe_allow_html=True)
-        a, b = st.columns([2, 1.4])
-        with a:
-            st.text_input("Nombre del cliente *", key="nc_nombre", placeholder="Nombre y apellido")
-            mensaje_error("nc_nombre")
-        with b:
-            st.text_input("RUT *", key="nc_rut", placeholder="12.345.678-9")
-            mensaje_error("nc_rut")
-        a, b = st.columns(2)
-        with a:
-            st.text_input("Correo electrónico *", key="nc_correo", placeholder="correo@ejemplo.cl")
-            mensaje_error("nc_correo")
-        with b:
-            st.text_input("Teléfono", key="nc_tel", placeholder="+56 9 1234 5678")
-            mensaje_error("nc_tel")
-
-        st.text_input("Nombre de la empresa *", key="nc_empresa", placeholder="Nombre de la empresa")
-
-        reg_col, com_col = st.columns(2)
-        with reg_col:
-            reg_sel = st.selectbox(
-                "Región", REGIONES, key="nc_region", index=None,
-                placeholder="Selecciona primero una región", on_change=al_cambiar_region,
-            )
-        with com_col:
-            comunas_disp = COMUNAS_POR_REGION.get(reg_sel, []) if reg_sel else []
-            st.selectbox(
-                "Comuna", comunas_disp, key="nc_comuna", index=None,
-                placeholder="Selecciona una comuna" if reg_sel else "Selecciona una región primero",
-                disabled=not bool(reg_sel),
-            )
-        st.button("Registrar cliente", type="primary", icon=":material/add:", on_click=registrar_cliente, key="btn_reg_cli")
-
-    with st.container(key="panel_filtros_cli"):
-        q = st.text_input("Buscar", key="fc_q", placeholder="Buscar por RUT, nombre, empresa o correo")
-        st.button("Limpiar filtros", key="fc_limpiar", on_click=limpiar_filtros, args=("fc_",))
-    v = c
-    if q:
-        pat = q.strip().lower()
-        txt = (
-            v["rut"].fillna("") + " " + v["nombre_cliente"].fillna("") + " "
-            + v["nombre_empresa"].fillna("") + " " + v["correo_cliente"].fillna("")
-        ).str.lower()
-        v = v[txt.str.contains(pat, regex=False)]
-    with st.container(key="panel_lista_cli"):
-        panel_cab("Listado de clientes", f"{len(v)} de {len(c)} clientes")
-        lista_clientes_html(v, conteo)
-    pie_admin()
 
 def lista_clientes_html(df: pd.DataFrame, conteo: dict):
     if df.empty:
@@ -2654,7 +2560,7 @@ def pg_clientes():
             st.text_input("Nombre del cliente *", key="nc_nombre", placeholder="Nombre y apellido")
             mensaje_error("nc_nombre")
         with b:
-            st.text_input("RUT *", key="nc_rut", placeholder="12.345.678-9")
+            st.text_input("RUT (7 u 8 números) *", key="nc_rut", placeholder="Ej: 1234567 o 12345678")
             mensaje_error("nc_rut")
         a, b = st.columns(2)
         with a:
@@ -2664,7 +2570,7 @@ def pg_clientes():
             st.text_input("Teléfono", key="nc_tel", placeholder="+56 9 1234 5678")
             mensaje_error("nc_tel")
 
-        st.text_input("Nombre de la empresa *", key="nc_empresa", placeholder="Nombre de la empresa")
+        st.text_input("Nombre de la empresa (opcional)", key="nc_empresa", placeholder="Nombre de la empresa")
 
         reg_col, com_col = st.columns(2)
         with reg_col:
@@ -2803,6 +2709,7 @@ def pg_tutorias():
                         })
             st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
     pie_admin()
+
 
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Personal (RF15, RF16, RF18)
@@ -2978,6 +2885,7 @@ def pg_personal():
                 )
     pie_admin()
 
+
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Calendario
 # ══════════════════════════════════════════════════════════════════════
@@ -3151,7 +3059,6 @@ def obtener_correo_admin_destino() -> str:
 
 
 def enviar_correo_cliente_a_admin(cliente_info: dict, asunto: str, cuerpo: str, proyecto_nom: str | None) -> tuple[bool, str]:
-    """Envía el correo hacia el admin vía SMTP si está configurado en secrets.toml; si no, prepara enlace mailto."""
     correo_admin = obtener_correo_admin_destino()
     correo_cli = (limpio(cliente_info.get("correo_cliente")) or "").strip()
     nombre_cli = (limpio(cliente_info.get("nombre_cliente")) or "Cliente").strip()
@@ -3194,7 +3101,7 @@ def enviar_correo_cliente_a_admin(cliente_info: dict, asunto: str, cuerpo: str, 
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  PORTAL DEL CLIENTE (sin Horarios de tutorías + envío de correo)
+#  PORTAL DEL CLIENTE
 # ══════════════════════════════════════════════════════════════════════
 def cabecera_cliente():
     u = ss["usuario"]
@@ -3296,7 +3203,7 @@ def pg_cliente_inicio():
 
         if st.button("Enviar correo al administrador", type="primary", icon=":material/send:", key="btn_enviar_msg"):
             if not (asunto_m or "").strip() or not (cuerpo_m or "").strip():
-                ss["resultado_msg"] = ("error", "Completa el asunto y el mensaje antes de enviar.", None)
+                ss["resultado_msg"] = ("error", "Completa el asunto y el mensaje antes de enviar.")
             else:
                 proy_nom = opts_proy.get(entero(sel_p)) if sel_p is not None else None
                 enviado_smtp, info_smtp = enviar_correo_cliente_a_admin(u, asunto_m.strip(), cuerpo_m.strip(), proy_nom)
@@ -3306,36 +3213,22 @@ def pg_cliente_inicio():
                         "id_proyecto": entero(sel_p),
                         "asunto": asunto_m.strip(),
                         "mensaje": cuerpo_m.strip(),
-                        "estado_envio": "Enviado" if enviado_smtp else "Pendiente correo",
+                        "estado_envio": "Enviado" if enviado_smtp else "Error SMTP",
                     }).execute()
                 except Exception:  # noqa: BLE001
                     pass
 
-                subj_enc = urllib.parse.quote(f"[Analítica Soluciones] {asunto_m.strip()}")
-                body_enc = urllib.parse.quote(
-                    f"De: {limpio(u.get('nombre_cliente')) or ''} ({correo_cli_actual})\n"
-                    f"Proyecto: {proy_nom or 'General'}\n\n{cuerpo_m.strip()}"
-                )
-                mailto_url = f"mailto:{correo_admin_dest}?subject={subj_enc}&body={body_enc}"
-
-                for k in ("msg_asunto", "msg_cuerpo"):
-                    ss.pop(k, None)
-
                 if enviado_smtp:
-                    ss["resultado_msg"] = ("ok", info_smtp, None)
+                    for k in ("msg_asunto", "msg_cuerpo"):
+                        ss.pop(k, None)
+                    ss["resultado_msg"] = ("ok", info_smtp)
                 else:
-                    ss["resultado_msg"] = (
-                        "ok",
-                        f"Mensaje registrado para {correo_admin_dest}. Haz clic en el botón inferior para abrirlo en tu correo ({correo_cli_actual}) y enviarlo directamente.",
-                        mailto_url,
-                    )
+                    ss["resultado_msg"] = ("error", info_smtp)
             st.rerun()
 
         rm = ss.get("resultado_msg")
         if rm:
             banner("Contacto", rm[1], "ok" if rm[0] == "ok" else "error")
-            if len(rm) > 2 and rm[2]:
-                st.link_button("Abrir en mi cliente de correo (Gmail / Outlook)", rm[2], icon=":material/mail:")
     pie_admin()
 
 
