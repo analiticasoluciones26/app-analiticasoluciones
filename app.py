@@ -1564,8 +1564,8 @@ def login_admin(identificador: str, clave: str) -> bool:
 
 
 def login_cliente(rut_txt: str) -> bool:
-    """Inicia sesión de cliente aceptando solo 7 u 8 números sin validar dígito verificador."""
-    rut_buscado = solo_7_u_8_digitos(rut_txt)
+    """Inicia sesión de cliente."""
+    rut_buscado = solo_8_o_9_numeros(rut_txt)
     if not rut_buscado:
         return False
     try:
@@ -1577,7 +1577,6 @@ def login_cliente(rut_txt: str) -> bool:
             ss["rol"], ss["usuario"] = "cliente", f
             return True
     return False
-
 
 def cerrar_sesion():
     try:
@@ -1657,7 +1656,7 @@ def pg_login(rol: str):
             md(
                 f'<div class="pres"><div class="tile">{svg("user", 26)}</div>'
                 '<span class="eb">ACCESO DE CLIENTE</span><h2>Tu espacio te espera</h2>'
-                '<p>Ingresa tu RUT (solo 7 u 8 números) para consultar tus proyectos y avances.</p></div>'
+                '<p>Ingresa tu RUT para consultar tus proyectos y avances.</p></div>'
             )
         dos_p = ":" if error else ""
         with st.form(f"form_login_{rol}"):
@@ -1672,15 +1671,17 @@ def pg_login(rol: str):
                 )
             else:
                 ident = st.text_input(
-                    f"RUT (7 u 8 números){dos_p}", key="li_correo",
-                    placeholder="Ej: 1234567 o 12345678",
+                    f"RUT{dos_p}",
+                    key="li_correo",
+                    max_chars=9,
+                    placeholder="Ej: 220141322",
                 )
                 clave = ""
             if error:
                 texto = (
                     "RUT o contraseña inválidos. Revise sus credenciales."
                     if es_admin else
-                    "Ingresa un RUT de 7 u 8 números registrado en el sistema."
+                    "Ingresa un RUT válido registrado en el sistema."
                 )
                 md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto)}</span></div>')
             enviar = st.form_submit_button("Acceder a mi espacio", type="primary",
