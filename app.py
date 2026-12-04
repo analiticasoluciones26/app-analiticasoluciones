@@ -392,41 +392,26 @@ def formatear_rut_sin_dv(s: str | None) -> str:
     return (s or "").strip()
 
 
+def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
+    """Valida que venga con puntos y guion (ej: 12.345.678-9) y devuelve el RUT normalizado."""
+    txt = (s or "").strip().upper()
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{3}){2}-[0-9K]", txt):
+        return None
+    cuerpo, dv = txt.split("-", 1)
+    cuerpo_num = cuerpo.replace(".", "")
+    cuerpo_fmt = f"{int(cuerpo_num):,}".replace(",", ".")
+    return f"{cuerpo_fmt}-{dv}"
+
+
 def limpia_rut_cmp(s: str | None) -> str:
-    """Normaliza un RUT para comparación devolviendo los 8 o 9 números sin puntos ni guion."""
+    """Normaliza un RUT para comparación devolviendo los números sin puntos ni guion."""
     txt = (s or "").strip().upper()
     if "-" in txt:
         cuerpo_parte, dv_parte = txt.split("-", 1)
         cuerpo_num = re.sub(r"\D", "", cuerpo_parte)
-        dv_num = re.sub(r"\D", "", dv_parte)[:1]
+        dv_num = re.sub(r"[^0-9K]", "", dv_parte)[:1]
         return f"{cuerpo_num}{dv_num}"
-    return re.sub(r"\D", "", txt)
-    
-def formatear_rut_sin_dv(s: str | None) -> str:
-    """Formatea un RUT de 8 o 9 números con puntos y guion sin validar verificador."""
-    txt = (s or "").strip().upper()
-    numeros = re.sub(r"\D", "", txt)
-    if len(numeros) in (8, 9):
-        cuerpo_fmt = f"{int(numeros):,}".replace(",", ".")
-        return f"{cuerpo_fmt}-0"
-    if len(numeros) > 9:
-        cuerpo, extra = numeros[:9], numeros[9]
-        cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
-        return f"{cuerpo_fmt}-{extra}"
-    return txt
-
-
-def limpia_rut_cmp(s: str | None) -> str:
-    """Normaliza un RUT de cliente para comparación ignorando puntos, guion y verificador."""
-    txt = (s or "").strip().upper()
-    if "-" in txt:
-        txt = txt.split("-", 1)[0]
-    numeros = re.sub(r"\D", "", txt)
-    if len(numeros) in (8, 9):
-        return numeros
-    if len(numeros) > 9:
-        return numeros[:9]
-    return numeros
+    return re.sub(r"[^0-9K]", "", txt)
 
 
 def norm_estado(v) -> str:
@@ -1564,16 +1549,18 @@ def login_admin(identificador: str, clave: str) -> bool:
 
 
 def login_cliente(rut_txt: str) -> bool:
-    """Inicia sesión de cliente."""
-    rut_buscado = solo_8_o_9_numeros(rut_txt)
-    if not rut_buscado:
+    """Inicia sesión de cliente exigiendo RUT con puntos y guion (ej: 12.345.678-9)."""
+    rut_fmt = formato_rut_con_puntos_y_guion(rut_txt)
+    if not rut_fmt:
         return False
+    rut_cmp = limpia_rut_cmp(rut_fmt)
     try:
         filas = sb().table("cliente").select("*").execute().data or []
     except Exception:  # noqa: BLE001
         return False
     for f in filas:
-        if limpia_rut_cmp(f.get("rut")) == rut_buscado:
+        db_fmt = formato_rut_con_puntos_y_guion(f.get("rut")) or norm_rut(f.get("rut"))
+        if db_fmt == rut_fmt or limpia_rut_cmp(f.get("rut")) == rut_cmp:
             ss["rol"], ss["usuario"] = "cliente", f
             return True
     return False
@@ -1656,7 +1643,7 @@ def pg_login(rol: str):
             md(
                 f'<div class="pres"><div class="tile">{svg("user", 26)}</div>'
                 '<span class="eb">ACCESO DE CLIENTE</span><h2>Tu espacio te espera</h2>'
-                '<p>Ingresa tu RUT para consultar tus proyectos y avances.</p></div>'
+                '<p>Ingresa tu RUT (solo 7 u 8 números) para consultar tus proyectos y avances.</p></div>'
             )
         dos_p = ":" if error else ""
         with st.form(f"form_login_{rol}"):
@@ -1671,17 +1658,15 @@ def pg_login(rol: str):
                 )
             else:
                 ident = st.text_input(
-                    f"RUT{dos_p}",
-                    key="li_correo",
-                    max_chars=9,
-                    placeholder="Ej: 220141322",
+                    f"RUT (7 u 8 números){dos_p}", key="li_correo",
+                    placeholder="Ej: 1234567 o 12345678",
                 )
                 clave = ""
             if error:
                 texto = (
                     "RUT o contraseña inválidos. Revise sus credenciales."
                     if es_admin else
-                    "Ingresa un RUT válido registrado en el sistema."
+                    "Ingresa un RUT de 7 u 8 números registrado en el sistema."
                 )
                 md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto)}</span></div>')
             enviar = st.form_submit_button("Acceder a mi espacio", type="primary",
