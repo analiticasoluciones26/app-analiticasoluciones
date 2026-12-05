@@ -54,7 +54,6 @@ ETAPAS_PROYECTO = [
 
 TIPOS_PROYECTO = [
     "Aplicación web",
-    "Tutoría",
     "Continuidad",
     "Análisis de datos",
     "Automatización",
@@ -416,6 +415,17 @@ def formatear_rut_sin_dv(s: str | None) -> str:
         cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
         return f"{cuerpo_fmt}-{dv}"
     return (s or "").strip()
+
+
+def parsear_rut_chileno(rut_raw: str | None) -> str | None:
+    """Acepta RUT con o sin puntos/guion y con DV 0-9 o K; devuelve formato 12.345.678-9."""
+    limpio_rut = re.sub(r"[^0-9kK]", "", (rut_raw or "").strip().upper())
+    if len(limpio_rut) < 8 or len(limpio_rut) > 10:
+        return None
+    cuerpo, dv = limpio_rut[:-1], limpio_rut[-1]
+    if not cuerpo.isdigit() or not re.fullmatch(r"[0-9K]", dv):
+        return None
+    return norm_rut(limpio_rut)
 
 
 def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
@@ -957,6 +967,42 @@ def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, eta
     return str(ultima["etapa"]), avance_calc, hist
 
 
+def presupuesto_reconocido_proyecto(
+    presupuesto_val: float,
+    estado_norm: str,
+    pe_df: pd.DataFrame,
+    etapas_id: dict,
+    idp: int | None,
+) -> tuple[float, float]:
+    """
+    Devuelve (monto_reconocido, proporcion_0_a_1) según etapas completadas:
+    - Desde etapa 5 ('Prueba 15 días'): 50 % del presupuesto.
+    - Desde etapa 7 ('Despliegue') o estado terminado: 100 % del presupuesto.
+    - Antes de etapa 5: 0 %.
+    """
+    base = max(0.0, float(presupuesto_val or 0.0))
+    if base <= 0:
+        return 0.0, 0.0
+
+    max_ord = 0
+    if idp is not None and not pe_df.empty:
+        sub = pe_df[pe_df["id_proyecto"].map(entero) == idp]
+        for r in sub.to_dict("records"):
+            ide = entero(r.get("id_etapa"))
+            _, ord_i = etapas_id.get(ide, (f"Etapa {ide}", ide or 1))
+            if ord_i > max_ord:
+                max_ord = ord_i
+
+    if estado_norm == ESTADO_TERMINADO or max_ord >= 7:
+        frac = 1.0
+    elif max_ord >= 5:
+        frac = 0.5
+    else:
+        frac = 0.0
+
+    return base * frac, frac
+
+
 def sincronizar_estado_por_etapas(idp: int, orden_max: int):
     """Mantiene coherente estado_proyecto con las etapas completadas y limpia sesiones al finalizar."""
     try:
@@ -1009,6 +1055,9 @@ def proyectos_df() -> pd.DataFrame:
     estados_norm = []
     etapas_actuales = []
     avances = []
+    pres_reconocidos = []
+    pct_reconocidos = []
+
     for r in p.to_dict("records"):
         idp = entero(r["id_proyecto"])
         est = norm_estado(r["estado_proyecto"])
@@ -1019,14 +1068,22 @@ def proyectos_df() -> pd.DataFrame:
             av_et = 100.0
         elif max_ord >= 2 and est == ESTADO_POR_INICIAR:
             est = ESTADO_EN_CURSO
+
+        pres_base = float(pd.to_numeric(r.get("presupuesto"), errors="coerce") or 0.0)
+        m_rec, frac_rec = presupuesto_reconocido_proyecto(pres_base, est, pe, etapas_id, idp)
+
         estados_norm.append(est)
         etapas_actuales.append(et_nom)
         avances.append(av_et)
+        pres_reconocidos.append(m_rec)
+        pct_reconocidos.append(frac_rec * 100.0)
 
     p["estado"] = estados_norm
     p["etapa_actual"] = etapas_actuales
     p["avance"] = avances
     p["presupuesto_n"] = pd.to_numeric(p["presupuesto"], errors="coerce").fillna(0)
+    p["presupuesto_reconocido"] = pres_reconocidos
+    p["pct_reconocido"] = pct_reconocidos
     return p
 
 
@@ -1867,19 +1924,26 @@ def lista_proyectos(df: pd.DataFrame):
         av = float(r["avance"])
         et_txt = limpio(r.get("etapa_actual"))
         sub_proy = esc(r["cliente"]) + (f" · {esc(et_txt)}" if et_txt else "")
+        rec_val = float(r.get("presupuesto_reconocido") or 0.0)
+        pres_sub = f'<div class="sub">Reconocido: {clp(rec_val)}</div>' if rec_val > 0 else ""
         filas += (
             f'<div class="fila cols-proy"><div><div class="nom">{esc(r["nombre_proyecto"])}</div>'
             f'<div class="sub">{sub_proy}</div></div>'
             f'<div>{esc(limpio(r["tipo_proyecto"]) or "—")}</div>'
             f'<div>{badge_estado(r["estado"])}</div><div>{badge_prioridad(r["prioridad_proyecto"])}</div>'
             f'<div><div>{fecha_txt(r["fecha_inicio"])}</div><div class="sub">Entrega {fecha_txt(r["fecha_termino_estimada"])}</div></div>'
-            f'<div>{clp(r["presupuesto_n"]) if r["presupuesto_n"] else "—"}</div>'
+            f'<div>{clp(r["presupuesto_n"]) if r["presupuesto_n"] else "—"}{pres_sub}</div>'
             f'<div><div class="barra"><i style="width:{av:.0f}%"></i></div><div class="sub">{av:.0f} %</div></div></div>'
         )
     filas += "</div>"
     md(filas)
     total = df["presupuesto_n"].sum()
-    md(f'<div class="resumen-lista">{len(df)} proyectos · Presupuesto total {clp(total)}</div>')
+    rec_total = df["presupuesto_reconocido"].sum() if "presupuesto_reconocido" in df.columns else 0.0
+    md(
+        f'<div class="resumen-lista">{len(df)} proyectos · Presupuesto base {clp(total)}'
+        + (f' · Reconocido por hitos {clp(rec_total)}' if rec_total > 0 else "")
+        + "</div>"
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -1905,28 +1969,46 @@ def pg_dashboard():
         + "</div>"
     )
 
-    term = p[p["estado"] == ESTADO_TERMINADO]
-    total_term = term["presupuesto_n"].sum()
+    con_hito = p[p["presupuesto_reconocido"] > 0]
+    total_reconocido = float(p["presupuesto_reconocido"].sum())
+    total_base_cartera = float(p["presupuesto_n"].sum())
+
     with st.container(key="panel_ganancias"):
-        panel_cab("Ganancias acumuladas", "Presupuesto de los proyectos terminados.")
+        panel_cab(
+            "Presupuesto reconocido por etapas",
+            "50 % al llegar a Prueba 15 días y 100 % al llegar a Despliegue.",
+        )
         md(
             f'<div style="text-align:center">'
-            f'<div class="grande">{clp(total_term)}</div>'
-            f'<div class="ctx" style="margin-top:6px">Total acumulado en {len(term)} proyectos terminados</div>'
+            f'<div class="grande">{clp(total_reconocido)}</div>'
+            f'<div class="ctx" style="margin-top:6px">Reconocido en {len(con_hito)} proyecto(s) · '
+            f'Presupuesto base total: {clp(total_base_cartera)}</div>'
             f'</div>'
         )
-        por_cli = {t: term.loc[term["tipo_cli"] == t, "presupuesto_n"].sum() for t in ("Empresa", "Particular", "Personal")}
+        por_cli = {
+            t: float(p.loc[p["tipo_cli"] == t, "presupuesto_reconocido"].sum())
+            for t in ("Empresa", "Particular", "Personal")
+        }
         md('<div class="tres">' + "".join(
-            f'<div class="mini"><div class="l">{t}</div><div class="v">{clp(v)}</div></div>' for t, v in por_cli.items()
+            f'<div class="mini"><div class="l">{t}</div><div class="v">{clp(v)}</div></div>'
+            for t, v in por_cli.items()
         ) + "</div>")
         tipos = (
-            term.groupby(term["tipo_proyecto"].fillna("Sin tipo"))["presupuesto_n"].sum().sort_values(ascending=False)
-            if not term.empty else pd.Series(dtype=float)
+            con_hito.groupby(con_hito["tipo_proyecto"].fillna("Sin tipo"))["presupuesto_reconocido"]
+            .sum()
+            .sort_values(ascending=False)
+            if not con_hito.empty else pd.Series(dtype=float)
         )
-        md(barras("Presupuesto por tipo de proyecto",
-                  [(k, float(v), C_EN_CURSO) for k, v in tipos.items()], float(total_term)) if len(tipos)
-           else '<div class="ctx" style="text-align:center">Aún no hay proyectos terminados con presupuesto.</div>')
-        md('<div class="nota-pie">El presupuesto no equivale a ingresos. Los cobros y gastos no se registran en esta vista.</div>')
+        md(
+            barras(
+                "Presupuesto reconocido por tipo de proyecto",
+                [(k, float(v), C_EN_CURSO) for k, v in tipos.items()],
+                total_reconocido,
+            )
+            if len(tipos)
+            else '<div class="ctx" style="text-align:center">Aún no hay proyectos en Prueba 15 días o Despliegue con presupuesto.</div>'
+        )
+        md('<div class="nota-pie">Se reconoce 50 % en Prueba 15 días y el 50 % restante en Despliegue.</div>')
 
     with st.container(key="panel_lista"):
         panel_cab("Todos los proyectos", "Filtra el listado según el estado de cada proyecto.")
@@ -2201,7 +2283,7 @@ PLANILLAS = {
 
 CLIENTES_DEMO_5 = [
     {
-        "rut": "18452910",
+        "rut": "18.452.910-7",
         "nombre_cliente": "Camila Rojas Munizaga",
         "correo_cliente": "camila.rojas@nortesur.cl",
         "nombre_empresa": "Consultora NorteSur SpA",
@@ -2210,7 +2292,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "La Serena",
     },
     {
-        "rut": "15903421",
+        "rut": "15.903.421-6",
         "nombre_cliente": "Matías Contreras Vega",
         "correo_cliente": "mcontreras@agroelqui.cl",
         "nombre_empresa": "AgroExport Elqui Ltda.",
@@ -2219,7 +2301,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Ovalle",
     },
     {
-        "rut": "19874205",
+        "rut": "19.874.205-3",
         "nombre_cliente": "Valentina Araya Pizarro",
         "correo_cliente": "valen.araya96@gmail.com",
         "nombre_empresa": "",
@@ -2228,7 +2310,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Coquimbo",
     },
     {
-        "rut": "16320789",
+        "rut": "16.320.789-3",
         "nombre_cliente": "Sebastián Herrera Soto",
         "correo_cliente": "sherrera@solucionespacifico.cl",
         "nombre_empresa": "Logística Pacífico S.A.",
@@ -2237,7 +2319,7 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Viña del Mar",
     },
     {
-        "rut": "20145632",
+        "rut": "20.145.632-K",
         "nombre_cliente": "Fernanda Tapia Olivares",
         "correo_cliente": "fernanda.tapia.o@gmail.com",
         "nombre_empresa": "",
@@ -2246,17 +2328,6 @@ CLIENTES_DEMO_5 = [
         "comuna_cliente": "Providencia",
     },
 ]
-
-
-def parsear_rut_chileno(rut_raw: str | None) -> str | None:
-    """Acepta RUT con o sin puntos/guion y con DV 0-9 o K; devuelve formato 12.345.678-9."""
-    limpio_rut = re.sub(r"[^0-9kK]", "", (rut_raw or "").strip().upper())
-    if len(limpio_rut) < 8 or len(limpio_rut) > 10:
-        return None
-    cuerpo, dv = limpio_rut[:-1], limpio_rut[-1]
-    if not cuerpo.isdigit() or not re.fullmatch(r"[0-9K]", dv):
-        return None
-    return norm_rut(limpio_rut)
 
 
 def sincronizar_clientes_sheets():
@@ -2423,6 +2494,7 @@ def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
                 r["rut"] = parsear_rut_chileno(r["rut"])
         out.append(r)
     return out
+
 
 def registrar_carga_log(nombre_archivo: str, tipo_plantilla: str, estado_carga: str, filas_total: int, errores: list[str]):
     try:
@@ -2594,7 +2666,11 @@ def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
         subtitulo = f"{prio_txt} · {et_act}"
 
     cod = f"PRJ-{idp:03d}" if idp is not None else "PRJ"
-    pres_txt = clp(r["presupuesto_n"]) if r["presupuesto_n"] else "$0"
+    pres_base = float(r["presupuesto_n"] or 0.0)
+    pres_txt = clp(pres_base) if pres_base else "$0"
+    rec_val = float(r.get("presupuesto_reconocido") or 0.0)
+    pct_rec = float(r.get("pct_reconocido") or 0.0)
+    rec_txt = f" · Reconocido por etapas: {clp(rec_val)} ({pct_rec:.0f} %)" if pres_base > 0 else ""
     f_entrega = fecha_corta_txt(r.get("fecha_termino_estimada") or r.get("fecha_termino_real"))
     et_header = dict(ETAPAS_PROYECTO).get(siguiente_orden, et_act)
 
@@ -2616,7 +2692,10 @@ def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
             f'<div class="barra"><i style="width:{av_calc:.0f}%"></i></div></div>'
             f'</div>'
         )
-        md(f'<div class="proy-pres-box"><div class="pl">Presupuesto</div><div class="pv">{esc(pres_txt)}</div></div>')
+        md(
+            f'<div class="proy-pres-box"><div class="pl">Presupuesto base</div>'
+            f'<div class="pv">{esc(pres_txt)}<span style="font-size:13px;font-weight:500;color:#5b6472">{esc(rec_txt)}</span></div></div>'
+        )
         md(
             f'<div class="etapas-bar">'
             f'<b>Etapa actual: {esc(et_header)}</b>'
@@ -2707,12 +2786,12 @@ def al_cambiar_region():
 def registrar_cliente():
     s = ss
     err: dict[str, str] = {}
-    rut_nums = solo_8_o_9_numeros(s.get("nc_rut"))
+    rut_formateado = parsear_rut_chileno(s.get("nc_rut"))
 
     if not (s.get("nc_nombre") or "").strip():
         err["nc_nombre"] = "Ingresa el nombre del cliente."
-    if not rut_nums:
-        err["nc_rut"] = "Ingresa solo 8 o 9 números (sin puntos, guion ni letras)."
+    if not rut_formateado:
+        err["nc_rut"] = "Ingresa un RUT válido (Ej: 12.345.678-9 o 123456789)."
 
     if not valida_correo(s.get("nc_correo", "")):
         err["nc_correo"] = "Ingresa un correo electrónico válido."
@@ -2724,9 +2803,8 @@ def registrar_cliente():
         s["resultado_cli"] = None
         return
 
-    rut_guardado = formatear_rut_sin_dv(rut_nums)
     payload = {
-        "rut": rut_guardado,
+        "rut": rut_formateado,
         "nombre_cliente": s["nc_nombre"].strip(),
         "nombre_empresa": (s.get("nc_empresa") or "").strip() or None,
         "correo_cliente": s["nc_correo"].strip(),
@@ -2741,7 +2819,7 @@ def registrar_cliente():
             s[k] = ""
         s["nc_region"] = None
         s["nc_comuna"] = None
-        s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_guardado}.")
+        s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_formateado}.")
     except Exception as e:  # noqa: BLE001
         s["resultado_cli"] = ("error", f"No se pudo registrar el cliente: {e}")
 
@@ -2791,10 +2869,10 @@ def pg_clientes():
             mensaje_error("nc_nombre")
         with b:
             st.text_input(
-                "RUT (8 o 9 números) *",
+                "RUT *",
                 key="nc_rut",
-                max_chars=9,
-                placeholder="Ej: 220141322",
+                max_chars=12,
+                placeholder="Ej: 12.345.678-9",
             )
             mensaje_error("nc_rut")
         a, b = st.columns(2)
@@ -3368,6 +3446,9 @@ def datos_cliente():
     estados_norm = []
     etapas_act = []
     avances = []
+    pres_reconocidos = []
+    pct_reconocidos = []
+
     for r in p.to_dict("records"):
         idp = entero(r["id_proyecto"])
         est = norm_estado(r["estado_proyecto"])
@@ -3378,14 +3459,22 @@ def datos_cliente():
             av_et = 100.0
         elif max_ord >= 2 and est == ESTADO_POR_INICIAR:
             est = ESTADO_EN_CURSO
+
+        pres_base = float(pd.to_numeric(r.get("presupuesto"), errors="coerce") or 0.0)
+        m_rec, frac_rec = presupuesto_reconocido_proyecto(pres_base, est, pe, etapas_id, idp)
+
         estados_norm.append(est)
         etapas_act.append(et_nom)
         avances.append(av_et)
+        pres_reconocidos.append(m_rec)
+        pct_reconocidos.append(frac_rec * 100.0)
 
     p["estado"] = estados_norm
     p["etapa_actual"] = etapas_act
     p["avance"] = avances
     p["presupuesto_n"] = pd.to_numeric(p["presupuesto"], errors="coerce").fillna(0)
+    p["presupuesto_reconocido"] = pres_reconocidos
+    p["pct_reconocido"] = pct_reconocidos
     p["cliente"] = limpio(u.get("nombre_empresa")) or limpio(u.get("nombre_cliente")) or ""
     return p, pe, etapas_id
 
