@@ -21,6 +21,8 @@ import urllib.parse
 from datetime import date, datetime, time, timedelta
 from email.message import EmailMessage
 from pathlib import Path
+import base64
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -30,7 +32,7 @@ from supabase import Client, create_client
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIGURACIÓN  (alineada con el esquema real de Supabase)
 # ══════════════════════════════════════════════════════════════════════
-BASE_DIR = Path(__file__).parent
+BASE_DIR = Path(__file__).resolve().parent
 LOGO_PATH = BASE_DIR / "assets" / "logoAS.png"
 
 ESTADO_POR_INICIAR = "pausado"
@@ -359,6 +361,22 @@ def entero(x):
         return None if x is None else int(float(x))
     except (TypeError, ValueError):
         return None
+
+def render_logo_centrado(width: int = 112):
+    """Renderiza el logo centrado horizontalmente sin depender de PIL si el archivo no está listo."""
+    try:
+        if LOGO_PATH and Path(LOGO_PATH).exists():
+            b64 = base64.b64encode(Path(LOGO_PATH).read_bytes()).decode("utf-8")
+            st.markdown(
+                f"""
+                <div style="display: flex; justify-content: center; align-items: center; width: 100%; margin: 0.25rem 0 0.75rem 0;">
+                    <img src="data:image/png;base64,{b64}" width="{width}" style="display: block; margin: 0 auto; border-radius: 50%;" alt="Analítica Soluciones" />
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def norm_rut(s: str | None) -> str:
