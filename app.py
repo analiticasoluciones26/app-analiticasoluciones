@@ -7,7 +7,7 @@ Estructura esperada:
     app.py
     requirements.txt
     .streamlit/secrets.toml     (SUPABASE_URL, SUPABASE_KEY, opcional SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS)
-    assets/logo.png
+    assets/logoAS.png
 """
 from __future__ import annotations
 
@@ -17,11 +17,8 @@ import html as _html
 import io
 import re
 import smtplib
-import urllib.parse
 from datetime import date, datetime, time, timedelta
 from email.message import EmailMessage
-from pathlib import Path
-import base64
 from pathlib import Path
 
 import pandas as pd
@@ -361,6 +358,7 @@ def entero(x):
         return None if x is None else int(float(x))
     except (TypeError, ValueError):
         return None
+
 
 def render_logo_centrado(width: int = 112):
     """Renderiza el logo centrado horizontalmente sin depender de PIL si el archivo no está listo."""
@@ -798,71 +796,6 @@ def leer_clientes_sheets() -> pd.DataFrame:
     sheet_id = st.secrets.get("SHEET_CLIENTES_ID", "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg").strip()
     url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
     return pd.read_csv(url_sheet, dtype=str).fillna("")
-
-
-def sincronizar_clientes_sheets():
-    try:
-        df = leer_clientes_sheets()
-        if df.empty:
-            st.warning("La hoja de Google Sheets no tiene filas de clientes.")
-            return
-
-        df.columns = [str(c).strip().lower() for c in df.columns]
-        requeridas = {"rut", "nombre_cliente", "correo_cliente"}
-        if not requeridas.issubset(set(df.columns)):
-            st.error(f"Faltan columnas obligatorias en la hoja: {', '.join(sorted(requeridas - set(df.columns)))}")
-            return
-
-        procesados = 0
-        errores = []
-
-        for idx, fila in df.iterrows():
-            rut_raw = str(fila.get("rut", "")).strip()
-            nombre = str(fila.get("nombre_cliente", "")).strip()
-            correo = str(fila.get("correo_cliente", "")).strip()
-            empresa = str(fila.get("nombre_empresa", "")).strip() or None
-            tel = str(fila.get("telefono_cliente", "")).strip() or None
-            region = str(fila.get("region_cliente", "")).strip() or None
-            comuna = str(fila.get("comuna_cliente", "")).strip() or None
-
-            if not rut_raw and not nombre and not correo:
-                continue
-
-            rut_digitos = solo_7_u_8_digitos(rut_raw)
-            if not rut_digitos:
-                errores.append(f"Fila {idx + 2}: el RUT debe tener solo 7 u 8 números ({rut_raw or 'vacío'}).")
-                continue
-            if not nombre:
-                errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
-                continue
-            if not valida_correo(correo):
-                errores.append(f"Fila {idx + 2}: correo inválido ({correo}).")
-                continue
-            if tel and not valida_telefono(tel):
-                errores.append(f"Fila {idx + 2}: teléfono inválido ({tel}).")
-                continue
-            if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
-                comuna = None
-
-            payload = {
-                "rut": formatear_rut_sin_dv(rut_digitos),
-                "nombre_cliente": nombre,
-                "nombre_empresa": empresa,
-                "correo_cliente": correo,
-                "telefono_cliente": tel,
-                "region_cliente": region,
-                "comuna_cliente": comuna,
-            }
-            sb().table("cliente").upsert(payload, on_conflict="rut").execute()
-            procesados += 1
-
-        if procesados > 0:
-            invalidar()
-            st.success(f"Se sincronizaron {procesados} cliente(s) desde Google Sheets.")
-        if errores:
-            st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo sincronizar desde Google Sheets: {e}")
 
 
 def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, etapas_id: dict) -> tuple[str, float, pd.DataFrame]:
@@ -1384,6 +1317,26 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .st-key-li_clave_cliente button span {
     color: #405474 !important;
 }
+.st-key-li_clave_admin button:not([aria-pressed="true"]) span,
+.st-key-li_clave_cliente button:not([aria-pressed="true"]) span {
+    display: none !important;
+}
+.st-key-li_clave_admin button:not([aria-pressed="true"])::before,
+.st-key-li_clave_cliente button:not([aria-pressed="true"])::before {
+    content: "\\e8f5";
+    font-family: "Material Symbols Rounded";
+    font-size: 20px;
+}
+.st-key-li_clave_admin button[aria-pressed="true"] span,
+.st-key-li_clave_cliente button[aria-pressed="true"] span {
+    display: none !important;
+}
+.st-key-li_clave_admin button[aria-pressed="true"]::before,
+.st-key-li_clave_cliente button[aria-pressed="true"]::before {
+    content: "\\e8f4";
+    font-family: "Material Symbols Rounded";
+    font-size: 20px;
+}
 .st-key-card_login [data-testid="stBaseButton-primaryFormSubmit"] { background: #fff !important; color: #131e3a !important; height: 52px; min-height: 52px; width: 100%; border-radius: 12px !important; border: none !important; }
 .st-key-card_login [data-testid="stBaseButton-primaryFormSubmit"] p { color: #131e3a !important; font-size: 14px !important; font-weight: 600; }
 .st-key-card_login [data-testid="stBaseButton-secondary"] { background: transparent !important; border: none !important; color: #c9d9ee !important; box-shadow: none; }
@@ -1618,6 +1571,7 @@ def login_cliente(rut_txt: str) -> bool:
             return True
     return False
 
+
 def cerrar_sesion():
     try:
         sb().auth.sign_out()
@@ -1751,9 +1705,7 @@ def pg_login(rol: str):
 # ══════════════════════════════════════════════════════════════════════
 def sidebar_admin():
     with st.sidebar:
-        if LOGO_PATH.exists():
-            with st.container(key="logo_sidebar"):
-                st.image(str(LOGO_PATH), width=112)
+        render_logo_centrado(width=112)
         md(f'<div class="admin-id">{svg("shield", 14, NAVY)}<span>ADMINISTRACIÓN</span></div>')
         for pid, nombre, icono in NAV_ADMIN:
             st.button(
@@ -2159,6 +2111,7 @@ CLIENTES_DEMO_5 = [
     },
 ]
 
+
 def sincronizar_clientes_sheets():
     try:
         df = leer_clientes_sheets()
@@ -2222,6 +2175,7 @@ def sincronizar_clientes_sheets():
             st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
     except Exception as e:  # noqa: BLE001
         st.error(f"No se pudo sincronizar desde Google Sheets: {e}")
+
 
 def plantilla_excel(destino: str) -> bytes:
     cfg = PLANILLAS[destino]
@@ -2295,6 +2249,8 @@ def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
                 except (TypeError, ValueError):
                     errores.append(f"Fila {n}: «{c}» debe ser un número.")
     return errores
+
+
 def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
     cols = cfg["obligatorias"] + cfg["opcionales"]
     out = []
@@ -2642,6 +2598,7 @@ def registrar_cliente():
         s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_guardado}.")
     except Exception as e:  # noqa: BLE001
         s["resultado_cli"] = ("error", f"No se pudo registrar el cliente: {e}")
+
 
 def lista_clientes_html(df: pd.DataFrame, conteo: dict):
     if df.empty:
