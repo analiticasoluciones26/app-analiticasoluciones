@@ -407,24 +407,6 @@ def limpia_rut_admin(s: str | None) -> str:
     return re.sub(r"[^0-9kK]", "", (s or "").strip().upper())
 
 
-def solo_8_o_9_numeros(s: str | None) -> str | None:
-    """Devuelve la cadena si contiene exactamente 8 o 9 números; si no, None."""
-    txt = (s or "").strip()
-    if re.fullmatch(r"\d{8,9}", txt):
-        return txt
-    return None
-
-
-def formatear_rut_sin_dv(s: str | None) -> str:
-    """Formatea 8 o 9 números tomando el último número como dígito verificador (sin validar)."""
-    numeros = re.sub(r"\D", "", (s or "").strip().upper())
-    if len(numeros) in (8, 9):
-        cuerpo, dv = numeros[:-1], numeros[-1]
-        cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
-        return f"{cuerpo_fmt}-{dv}"
-    return (s or "").strip()
-
-
 def parsear_rut_chileno(rut_raw: str | None) -> str | None:
     """Acepta RUT con o sin puntos/guion y con DV 0-9 o K; devuelve formato 12.345.678-9."""
     limpio_rut = re.sub(r"[^0-9kK]", "", (rut_raw or "").strip().upper())
@@ -855,14 +837,17 @@ def agendar_proyectos(ids: list[int]):
         return ("aviso", f"No se pudieron repartir las horas en el calendario: {e}")
 
 
-def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | None, hora_fin: time | None) -> str:
+def reagendar_por_bloqueo(
+    fecha_ini: date | None = None,
+    fecha_fin: date | None = None,
+    hora_ini: time | None = None,
+    hora_fin: time | None = None,
+) -> str:
     """
-    Elimina las sesiones programadas que chocan con bloqueos (incluido el recién creado)
+    Elimina las sesiones programadas que chocan con cualquier bloqueo vigente
     y las reagenda automáticamente en el primer bloque de trabajo libre disponible.
     """
     hoy = hoy_agenda()
-    b_ini_m, b_fin_m = _rango_bloqueo_minutos(hora_ini, hora_fin)
-
     todos_bloqueos = _leer("bloqueo_horario")
     rangos_bloqueo_por_dia: dict[date, list[tuple[int, int]]] = {}
 
@@ -880,10 +865,13 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
         a_m, z_m = _rango_bloqueo_minutos(b.get("hora_inicio"), b.get("hora_fin"))
         _add_blq(bi, bf, a_m, z_m)
 
-    _add_blq(fecha_ini, fecha_fin, b_ini_m, b_fin_m)
+    if fecha_ini is not None:
+        bf_in = fecha_fin or fecha_ini
+        b_ini_m, b_fin_m = _rango_bloqueo_minutos(hora_ini, hora_fin)
+        _add_blq(fecha_ini, bf_in, b_ini_m, b_fin_m)
 
     if not rangos_bloqueo_por_dia:
-        return "Bloqueo registrado sin sesiones afectadas que reagendar."
+        return "No hay bloqueos vigentes con sesiones que reagendar."
 
     min_f = min(rangos_bloqueo_por_dia.keys())
     max_f_blq = max(rangos_bloqueo_por_dia.keys())
@@ -892,7 +880,7 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
         "sesion_programada",
         col_fecha="fecha_sesion",
         desde=min_f,
-        hasta=max_f_blq + timedelta(days=90),
+        hasta=max_f_blq + timedelta(days=120),
         orden="id_sesion",
     )
 
@@ -910,7 +898,7 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
             afectadas.append(s)
 
     if not afectadas:
-        return "Bloqueo registrado. No había sesiones programadas en ese horario."
+        return "Todo limpio: no había sesiones programadas chocando con bloqueos."
 
     for s in afectadas:
         ids_s = entero(s.get("id_sesion"))
@@ -930,7 +918,7 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
 
     max_fin = max(
         [_fecha_ag(p.get("fecha_termino_estimada")) or (max_f_blq + timedelta(days=30)) for p in proyectos_map.values()]
-        + [max_f_blq + timedelta(days=60)]
+        + [max_f_blq + timedelta(days=90)]
     )
     ocu = ocupacion(
         hoy, max_fin,
@@ -972,10 +960,20 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
 
     invalidar()
     sin_hueco = len(afectadas) - reagendadas
-    msg = f"Bloqueo registrado: {reagendadas} sesión(es) reagendada(s) automáticamente en bloques de trabajo libres."
+    msg = f"{reagendadas} sesión(es) reagendada(s) automáticamente en bloques de trabajo libres."
     if sin_hueco > 0:
         msg += f" {sin_hueco} sesión(es) no encontraron hueco disponible antes de su fecha límite."
     return msg
+
+
+def marcar_sesion_realizada(id_sesion: int, realizada: bool):
+    """Marca o desmarca una sesión de trabajo como realizada en Supabase."""
+    try:
+        nuevo_estado = "realizada" if realizada else "programada"
+        sb().table("sesion_programada").update({"estado_sesion": nuevo_estado}).eq("id_sesion", int(id_sesion)).execute()
+        invalidar()
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo actualizar el estado del bloque: {e}")
 
 
 def sesiones_mes(anio: int, mes: int) -> list[dict]:
@@ -1191,6 +1189,8 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
                     "titulo": f"Tutoría: {nom_tut}",
                     "categoria": "Tutoría",
                     "detalle": "Horario recurrente",
+                    "id_sesion": None,
+                    "estado_sesion": "",
                 })
             cur += timedelta(days=1)
 
@@ -1214,6 +1214,8 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
                 "titulo": f"{tipo_b}: {mot_b}" if mot_b else tipo_b,
                 "categoria": "Bloqueo",
                 "detalle": mot_b or tipo_b,
+                "id_sesion": None,
+                "estado_sesion": "",
             })
             cur += timedelta(days=1)
 
@@ -1223,35 +1225,28 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
         for p in proy.to_dict("records") if entero(p.get("id_proyecto")) is not None
     }
     for s in sesiones_mes(anio, mes):
-        if (limpio(s.get("estado_sesion")) or "programada") == "cancelada":
+        est_s = (limpio(s.get("estado_sesion")) or "programada").strip().lower()
+        if est_s == "cancelada":
             continue
         idp = entero(s.get("id_proyecto"))
         fch = pd.to_datetime(s.get("fecha_sesion"), errors="coerce")
         if idp is None or pd.isna(fch) or not (mes_ini <= fch.date() <= mes_fin):
             continue
         cod = codigo_proyecto(idp)
+        hecho = est_s == "realizada"
         filas.append({
             "fecha": pd.Timestamp(fch.date()),
             "hora_inicio": hora_txt(s.get("hora_inicio")),
             "hora_fin": hora_txt(s.get("hora_fin")),
-            "titulo": f"{cod} · {nombres_proy.get(idp, 'Proyecto')}",
+            "titulo": f"{'✓ ' if hecho else ''}{cod} · {nombres_proy.get(idp, 'Proyecto')}",
             "categoria": "Sesión de trabajo",
-            "detalle": "Pendiente de reprogramar" if s.get("estado_sesion") == "pendiente_reprogramacion"
-                       else f"Bloque de trabajo · {cod}",
+            "detalle": "Bloque realizado ✓" if hecho else f"Bloque de trabajo · {cod}",
+            "id_sesion": entero(s.get("id_sesion")),
+            "estado_sesion": est_s,
         })
 
     for p in proy.to_dict("records"):
         nom_p = limpio(p.get("nombre_proyecto")) or "Proyecto"
-        fi = pd.to_datetime(p.get("fecha_inicio"), errors="coerce")
-        if not pd.isna(fi) and mes_ini <= fi.date() <= mes_fin:
-            filas.append({
-                "fecha": pd.Timestamp(fi.date()),
-                "hora_inicio": "09:00",
-                "hora_fin": "",
-                "titulo": f"Inicio: {nom_p}",
-                "categoria": "Proyecto",
-                "detalle": "Fecha de inicio",
-            })
         ft = pd.to_datetime(p.get("fecha_termino_estimada"), errors="coerce")
         if not pd.isna(ft) and mes_ini <= ft.date() <= mes_fin:
             filas.append({
@@ -1261,10 +1256,12 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
                 "titulo": f"Entrega: {nom_p}",
                 "categoria": "Entrega",
                 "detalle": "Fecha de entrega",
+                "id_sesion": None,
+                "estado_sesion": "",
             })
 
     if not filas:
-        return pd.DataFrame(columns=["fecha", "hora_inicio", "hora_fin", "titulo", "categoria", "detalle"])
+        return pd.DataFrame(columns=["fecha", "hora_inicio", "hora_fin", "titulo", "categoria", "detalle", "id_sesion", "estado_sesion"])
     return pd.DataFrame(filas)
 
 
@@ -1283,7 +1280,7 @@ CSS = """
 [data-testid="stElementContainer"]:has(> style), .element-container:has(> style) { display: none !important; }
 
 .block-container, [data-testid="stMainBlockContainer"] {
-    padding: 32px 32px 24px 32px !important; max-width: 1216px !important;
+    padding: 28px 28px 24px 28px !important; max-width: 1380px !important;
 }
 [data-testid="stVerticalBlock"] { gap: 20px; }
 [data-testid="stHorizontalBlock"] { gap: 24px; }
@@ -1505,21 +1502,22 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .etapa-tile .et-sub { font-size: 11px; color: #5b6472; margin-top: 8px; }
 .etapa-tile.actual .et-sub { color: #3b4f73; font-weight: 500; }
 
-.cal { display: grid; grid-template-columns: repeat(7, 1fr); border: 1px solid #e5e7f0; border-radius: 16px; overflow: hidden; background: #fff; }
-.cal .dh { padding: 10px; font-size: 11px; font-weight: 600; color: #5b6472; background: #fafafd; border-bottom: 1px solid #e5e7f0; text-align: center; }
-.cal .dc { min-height: 112px; padding: 8px; border-right: 1px solid #eef0f6; border-bottom: 1px solid #eef0f6; display: flex; flex-direction: column; gap: 4px; }
+.cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border: 1px solid #e5e7f0; border-radius: 16px; overflow: hidden; background: #fff; width: 100%; }
+.cal .dh { padding: 10px 6px; font-size: 12px; font-weight: 600; color: #5b6472; background: #fafafd; border-bottom: 1px solid #e5e7f0; text-align: center; }
+.cal .dc { min-height: 124px; padding: 8px; border-right: 1px solid #eef0f6; border-bottom: 1px solid #eef0f6; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .cal .dc:nth-child(7n) { border-right: none; }
 .cal .dc.fuera { background: #fafafd; }
-.cal .dn { font-size: 12px; font-weight: 600; color: #20243c; }
+.cal .dn { font-size: 12px; font-weight: 600; color: #20243c; margin-bottom: 2px; }
 .cal .dc.fuera .dn { color: #b3b8c8; }
 .cal .dc.hoy .dn { background: #131e3a; color: #fff; border-radius: 999px; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; }
-.ev { font-size: 10px; line-height: 1.3; border-radius: 6px; padding: 3px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev { font-size: 11px; line-height: 1.35; border-radius: 6px; padding: 4px 6px; white-space: normal; word-break: break-word; }
 .ev-prog { background: #e6ebf3; color: #405474; }
 .ev-real { background: #e3f4ee; color: #1e896f; }
 .ev-canc { background: #fff2f0; color: #b8211a; }
 .ev-ent { background: #fff6e5; color: #a15c00; border-left: 3px solid #f2d900; font-weight: 600; }
-.ev-mas { font-size: 10px; color: #5b6472; }
 .mes-t { font-size: 20px; font-weight: 600; color: #20243c; text-align: center; padding-top: 8px; }
+.bloque-dia-card { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border: 1px solid #e5e7f0; border-radius: 12px; background: #fafafd; margin-bottom: 8px; }
+.bloque-dia-card.hecho { background: #f2fbf7; border-color: #bfe6d6; }
 
 .pie { padding-top: 12px; font-size: 11px; color: #5b6472; }
 .pie span { margin-right: 28px; }
@@ -1608,6 +1606,7 @@ div[data-baseweb="select"] div { font-size: 13px; }
     .donut-wrap { flex-direction: column; align-items: flex-start; }
     .lista .cab { display: none; }
     .lista .fila { grid-template-columns: 1fr; gap: 6px; }
+    .cal { grid-template-columns: repeat(1, minmax(0, 1fr)); }
 }
 @media (max-width: 600px) {
     .kpis { grid-template-columns: 1fr; }
@@ -2088,13 +2087,6 @@ def pg_dashboard():
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Registrar proyecto
 # ══════════════════════════════════════════════════════════════════════
-CAMPOS_REGISTRO = [
-    "f_cliente", "f_nombre", "f_objetivo", "f_tipo", "f_prioridad", "f_frecuencia",
-    "f_origen", "f_impacto", "f_urgencia", "f_factibilidad", "f_estado", "f_etapa_ini",
-    "f_inicio", "f_termino", "f_presupuesto",
-]
-
-
 def limpiar_registro():
     for k in ("f_nombre", "f_objetivo", "f_presupuesto"):
         ss[k] = ""
@@ -3172,12 +3164,17 @@ def pg_personal():
                         msg_reag = reagendar_por_bloqueo(bf_ini, bf_fin, bhi, bhf)
                         ss["_limpiar_blq_mot"] = True
                         invalidar()
-                        ss["pers_msg"] = ("ok", msg_reag)
+                        ss["pers_msg"] = ("ok", f"Bloqueo registrado. {msg_reag}")
                         st.rerun()
                     except Exception as e:  # noqa: BLE001
                         st.error(f"Error al registrar bloqueo: {e}")
                 else:
                     st.error("La fecha final debe ser igual o posterior a la inicial.")
+
+            if st.button("Limpiar sesiones en bloqueos existentes", icon=":material/autorenew:", key="btn_reag_blq_pers", use_container_width=True):
+                msg_reag = reagendar_por_bloqueo()
+                ss["pers_msg"] = ("ok", msg_reag)
+                st.rerun()
 
     with st.container(key="panel_pers_cuenta"):
         panel_cab("Datos de contacto y contraseña", "Actualiza tu correo electrónico, teléfono o contraseña de acceso.")
@@ -3280,16 +3277,37 @@ def mover_mes(delta: int):
 
 
 def hoy_mes():
-    hoy = date.today()
+    hoy = hoy_agenda()
     ss["cal_y"], ss["cal_m"] = hoy.year, hoy.month
+    ss["cal_dia_sel"] = hoy.isoformat()
 
 
 def pg_calendario():
-    hoy = date.today()
+    hoy = hoy_agenda()
     ss.setdefault("cal_y", hoy.year)
     ss.setdefault("cal_m", hoy.month)
     y, m = ss["cal_y"], ss["cal_m"]
-    encabezado("Calendario", "Bloques de trabajo con hora de inicio y término, tutorías, bloqueos y entregas.")
+
+    _, ult_dia_mes = calendar.monthrange(y, m)
+    dia_def = date(y, m, min(hoy.day, ult_dia_mes)) if (y == hoy.year and m == hoy.month) else date(y, m, 1)
+    dia_sel_str = ss.get("cal_dia_sel")
+    try:
+        dia_sel = date.fromisoformat(dia_sel_str) if dia_sel_str else dia_def
+    except ValueError:
+        dia_sel = dia_def
+    if dia_sel.year != y or dia_sel.month != m:
+        dia_sel = dia_def
+    ss["cal_dia_sel"] = dia_sel.isoformat()
+
+    c_top1, c_top2 = st.columns([5.5, 2.2], vertical_alignment="center")
+    with c_top1:
+        encabezado("Calendario", "Todos los bloques del mes visibles y check diario para registrar bloques realizados.")
+    with c_top2:
+        if st.button("Reagendar choques con bloqueos", icon=":material/autorenew:", type="secondary",
+                     key="btn_reag_cal", use_container_width=True):
+            msg_r = reagendar_por_bloqueo()
+            st.toast(msg_r)
+            st.rerun()
 
     ev_df = eventos_calendario_df(y, m)
 
@@ -3304,7 +3322,8 @@ def pg_calendario():
         por_dia: dict[int, list] = {}
         for r in ev_df.to_dict("records"):
             por_dia.setdefault(int(r["fecha"].day), []).append(r)
-        html_cal = '<div class="cal">' + "".join(f'<div class="dh">{d}</div>' for d in DIAS_SEMANA)
+
+        html_cal = '<div class="cal">' + "".join(f'<div class="dh">{d_nom}</div>' for d_nom in DIAS_SEMANA)
         for semana in calendar.Calendar(firstweekday=0).monthdatescalendar(y, m):
             for dia in semana:
                 fuera = dia.month != m
@@ -3312,7 +3331,7 @@ def pg_calendario():
                 evs = ""
                 if not fuera:
                     lista = sorted(por_dia.get(dia.day, []), key=lambda r: str(r["hora_inicio"]))
-                    for r in lista[:3]:
+                    for r in lista:
                         cat = r["categoria"]
                         if cat == "Tutoría":
                             cl = "ev-real"
@@ -3320,6 +3339,8 @@ def pg_calendario():
                             cl = "ev-canc"
                         elif cat == "Entrega":
                             cl = "ev-ent"
+                        elif (r.get("estado_sesion") or "") == "realizada":
+                            cl = "ev-real"
                         else:
                             cl = "ev-prog"
                         rango_h = (
@@ -3329,16 +3350,82 @@ def pg_calendario():
                         )
                         h_lbl = f"[{rango_h}] " if rango_h else ""
                         evs += f'<div class="ev {cl}">{esc(h_lbl)}{esc(r["titulo"])}</div>'
-                    if len(lista) > 3:
-                        evs += f'<div class="ev-mas">+{len(lista) - 3} más</div>'
                 html_cal += f'<div class="{clase}"><div class="dn">{dia.day}</div>{evs}</div>'
         md(html_cal + "</div>")
         md(
-            '<div class="ctx">Leyenda: <span class="badge b-term">Tutoría</span> '
-            '<span class="badge b-curso">Bloque de trabajo / Proyecto</span> '
+            '<div class="ctx">Leyenda: <span class="badge b-term">Tutoría / Bloque realizado</span> '
+            '<span class="badge b-curso">Bloque de trabajo pendiente</span> '
             '<span class="badge b-media">Entrega</span> '
             '<span class="badge b-alta">Bloqueo</span></div>'
         )
+
+    with st.container(key="panel_cal_dia"):
+        sel_col1, sel_col2 = st.columns([2, 4], vertical_alignment="center")
+        with sel_col1:
+            dia_elegido = st.date_input(
+                "Día a revisar",
+                value=dia_sel,
+                min_value=date(y, m, 1),
+                max_value=date(y, m, ult_dia_mes),
+                format="DD/MM/YYYY",
+                key="cal_picker_dia",
+            )
+            if dia_elegido != dia_sel:
+                ss["cal_dia_sel"] = dia_elegido.isoformat()
+                st.rerun()
+
+        evs_dia = (
+            ev_df[ev_df["fecha"].dt.date == dia_elegido].sort_values("hora_inicio").to_dict("records")
+            if not ev_df.empty else []
+        )
+        sesiones_dia = [e for e in evs_dia if e["categoria"] == "Sesión de trabajo" and e.get("id_sesion") is not None]
+        hechas_dia = sum(1 for s in sesiones_dia if (s.get("estado_sesion") or "") == "realizada")
+
+        with sel_col2:
+            panel_cab(
+                f"Bloques del {dia_elegido.strftime('%d/%m/%Y')}",
+                f"{len(evs_dia)} evento(s) en el día · {hechas_dia}/{len(sesiones_dia)} bloque(s) de proyecto realizados",
+            )
+
+        if not evs_dia:
+            md('<div class="ctx" style="padding:10px 0">No hay bloques ni eventos registrados este día.</div>')
+        else:
+            for idx_e, r in enumerate(evs_dia):
+                cat = r["categoria"]
+                rango_h = (
+                    formato_rango_bloqueo(r["hora_inicio"], r["hora_fin"])
+                    if cat == "Bloqueo"
+                    else formato_rango_horario(r["hora_inicio"], r["hora_fin"], fallback_todo_dia=False)
+                )
+                if cat == "Sesión de trabajo" and r.get("id_sesion") is not None:
+                    ids_ses = int(r["id_sesion"])
+                    esta_hecha = (r.get("estado_sesion") or "") == "realizada"
+                    col_chk, col_info = st.columns([0.9, 6.1], vertical_alignment="center")
+                    with col_chk:
+                        marcado = st.checkbox(
+                            "Hecho",
+                            value=esta_hecha,
+                            key=f"chk_ses_{ids_ses}_{dia_elegido.isoformat()}_{idx_e}",
+                        )
+                        if marcado != esta_hecha:
+                            marcar_sesion_realizada(ids_ses, marcado)
+                            st.rerun()
+                    with col_info:
+                        cls_card = "bloque-dia-card hecho" if esta_hecha else "bloque-dia-card"
+                        md(
+                            f'<div class="{cls_card}">'
+                            f'<div><b>{esc(rango_h)}</b> · {esc(r["titulo"])}</div>'
+                            f'<div>{badge_estado(ESTADO_TERMINADO if esta_hecha else ESTADO_EN_CURSO)}</div>'
+                            f'</div>'
+                        )
+                else:
+                    badge_cls = "b-term" if cat == "Tutoría" else ("b-alta" if cat == "Bloqueo" else "b-media")
+                    md(
+                        f'<div class="bloque-dia-card">'
+                        f'<div><b>{esc(rango_h or "—")}</b> · {esc(r["titulo"])} <span class="ctx">({esc(r["detalle"])})</span></div>'
+                        f'<div><span class="badge {badge_cls}">{esc(cat)}</span></div>'
+                        f'</div>'
+                    )
 
     with st.container(key="panel_cal_lista"):
         panel_cab(f"Agenda de {MESES[m - 1]} de {y}", f"{len(ev_df)} eventos en el mes")
