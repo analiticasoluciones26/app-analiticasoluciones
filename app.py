@@ -361,6 +361,14 @@ def formato_rango_horario(h_ini: str | None, h_fin: str | None, fallback_todo_di
     return "Todo el día" if fallback_todo_dia else ""
 
 
+def formato_rango_bloqueo(h_ini: str | None, h_fin: str | None) -> str:
+    hi = (h_ini or "").strip()
+    hf = (h_fin or "").strip()
+    if (not hi and not hf) or (hi.startswith("00:00") and hf.startswith("00:00")):
+        return "Todo el día"
+    return formato_rango_horario(hi, hf, fallback_todo_dia=True)
+
+
 def entero(x):
     x = limpio(x)
     try:
@@ -590,11 +598,30 @@ def _min_ag(v):
     v = limpio(v)
     if v is None:
         return None
+    if isinstance(v, time):
+        return v.hour * 60 + v.minute
     try:
         h, m = str(v)[:5].split(":")
         return int(h) * 60 + int(m)
     except ValueError:
         return None
+
+
+def _rango_bloqueo_minutos(hora_ini, hora_fin) -> tuple[int, int]:
+    """Devuelve (min_ini, min_fin) en 0..1440. Si es 00:00 a 00:00 (o vacío), bloquea todo el día."""
+    a = _min_ag(hora_ini)
+    z = _min_ag(hora_fin)
+    if a is None and z is None:
+        return 0, 1440
+    if a == 0 and (z == 0 or z is None):
+        return 0, 1440
+    if a is None:
+        a = 0
+    if z is None or (z == 0 and a > 0):
+        z = 1440
+    if z <= a:
+        return 0, 1440
+    return max(0, a), min(1440, z)
 
 
 def _hora_sql(m: int) -> str:
@@ -682,9 +709,7 @@ def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesion
         if bi is None:
             continue
         bf = _fecha_ag(b.get("fecha_fin")) or bi
-        a, z = _min_ag(b.get("hora_inicio")), _min_ag(b.get("hora_fin"))
-        if a is None or z is None:
-            a, z = 0, 1440
+        a, z = _rango_bloqueo_minutos(b.get("hora_inicio"), b.get("hora_fin"))
         for d in dias(bi, bf):
             marcar(d, a, z)
 
@@ -831,29 +856,66 @@ def agendar_proyectos(ids: list[int]):
 
 
 def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | None, hora_fin: time | None) -> str:
-    """Reagenda en otro horario libre las sesiones programadas afectadas por un bloqueo."""
+    """
+    Elimina las sesiones programadas que chocan con bloqueos (incluido el recién creado)
+    y las reagenda automáticamente en el primer bloque de trabajo libre disponible.
+    """
     hoy = hoy_agenda()
-    b_ini_m = (hora_ini.hour * 60 + hora_ini.minute) if hora_ini else 0
-    b_fin_m = (hora_fin.hour * 60 + hora_fin.minute) if hora_fin else 1440
+    b_ini_m, b_fin_m = _rango_bloqueo_minutos(hora_ini, hora_fin)
 
-    sesiones_rango = _leer("sesion_programada", col_fecha="fecha_sesion", desde=fecha_ini, hasta=fecha_fin, orden="id_sesion")
+    todos_bloqueos = _leer("bloqueo_horario")
+    rangos_bloqueo_por_dia: dict[date, list[tuple[int, int]]] = {}
+
+    def _add_blq(d_ini: date, d_fin: date, a_m: int, z_m: int):
+        cur_d = max(d_ini, hoy)
+        while cur_d <= d_fin:
+            rangos_bloqueo_por_dia.setdefault(cur_d, []).append((a_m, z_m))
+            cur_d += timedelta(days=1)
+
+    for b in todos_bloqueos:
+        bi = _fecha_ag(b.get("fecha_inicio"))
+        if bi is None:
+            continue
+        bf = _fecha_ag(b.get("fecha_fin")) or bi
+        a_m, z_m = _rango_bloqueo_minutos(b.get("hora_inicio"), b.get("hora_fin"))
+        _add_blq(bi, bf, a_m, z_m)
+
+    _add_blq(fecha_ini, fecha_fin, b_ini_m, b_fin_m)
+
+    if not rangos_bloqueo_por_dia:
+        return "Bloqueo registrado sin sesiones afectadas que reagendar."
+
+    min_f = min(rangos_bloqueo_por_dia.keys())
+    max_f_blq = max(rangos_bloqueo_por_dia.keys())
+
+    sesiones_candidatas = _leer(
+        "sesion_programada",
+        col_fecha="fecha_sesion",
+        desde=min_f,
+        hasta=max_f_blq + timedelta(days=90),
+        orden="id_sesion",
+    )
+
     afectadas = []
-    for s in sesiones_rango:
+    for s in sesiones_candidatas:
         if (limpio(s.get("estado_sesion")) or "programada") != "programada":
             continue
+        f_s = _fecha_ag(s.get("fecha_sesion"))
         sa = _min_ag(s.get("hora_inicio"))
         sz = _min_ag(s.get("hora_fin"))
-        if sa is None or sz is None:
+        if f_s is None or sa is None or sz is None:
             continue
-        if sa < b_fin_m and sz > b_ini_m:
+        blqs_dia = rangos_bloqueo_por_dia.get(f_s, [])
+        if any(sa < bz and sz > ba for ba, bz in blqs_dia):
             afectadas.append(s)
 
     if not afectadas:
-        return "Bloqueo registrado sin sesiones afectadas que reagendar."
+        return "Bloqueo registrado. No había sesiones programadas en ese horario."
 
-    ids_afectados = [entero(s.get("id_sesion")) for s in afectadas if entero(s.get("id_sesion")) is not None]
-    for ids_s in ids_afectados:
-        sb().table("sesion_programada").delete().eq("id_sesion", ids_s).execute()
+    for s in afectadas:
+        ids_s = entero(s.get("id_sesion"))
+        if ids_s is not None:
+            sb().table("sesion_programada").delete().eq("id_sesion", ids_s).execute()
 
     proy_ids = sorted({entero(s.get("id_proyecto")) for s in afectadas if entero(s.get("id_proyecto")) is not None})
     proyectos_map = {
@@ -864,15 +926,15 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
     horarios = _leer("horario_trabajo")
     if not [h for h in horarios if h.get("activo") is not False]:
         invalidar()
-        return f"Se eliminaron {len(afectadas)} sesión(es) bloqueada(s), pero no hay horario laboral activo para reagendar."
+        return f"Se liberaron {len(afectadas)} sesión(es) bloqueada(s), pero no hay horario laboral activo para reagendar."
 
     max_fin = max(
-        [_fecha_ag(p.get("fecha_termino_estimada")) or (fecha_fin + timedelta(days=30)) for p in proyectos_map.values()]
-        + [fecha_fin + timedelta(days=30)]
+        [_fecha_ag(p.get("fecha_termino_estimada")) or (max_f_blq + timedelta(days=30)) for p in proyectos_map.values()]
+        + [max_f_blq + timedelta(days=60)]
     )
     ocu = ocupacion(
         hoy, max_fin,
-        _leer("bloqueo_horario"), _leer("tutoria"), _leer("tutoria_horario"),
+        todos_bloqueos, _leer("tutoria"), _leer("tutoria_horario"),
         _leer("sesion_programada", col_fecha="fecha_sesion", desde=hoy, hasta=max_fin, orden="id_sesion"),
     )
 
@@ -883,6 +945,8 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
         p = proyectos_map.get(idp, {})
         f_orig = _fecha_ag(s.get("fecha_sesion")) or hoy
         f_lim = _fecha_ag(p.get("fecha_termino_estimada")) or max_fin
+        if f_lim < hoy:
+            f_lim = max_fin
         dur = max(DURACION_SESION_MIN, (_min_ag(s.get("hora_fin")) or 0) - (_min_ag(s.get("hora_inicio")) or 0))
 
         cur = max(f_orig, hoy)
@@ -908,9 +972,9 @@ def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | Non
 
     invalidar()
     sin_hueco = len(afectadas) - reagendadas
-    msg = f"Bloqueo registrado: {reagendadas} sesión(es) reagendada(s) en otro horario libre."
+    msg = f"Bloqueo registrado: {reagendadas} sesión(es) reagendada(s) automáticamente en bloques de trabajo libres."
     if sin_hueco > 0:
-        msg += f" {sin_hueco} sesión(es) no encontraron hueco disponible."
+        msg += f" {sin_hueco} sesión(es) no encontraron hueco disponible antes de su fecha límite."
     return msg
 
 
@@ -1140,7 +1204,7 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
         d_fin = bf.date() if not pd.isna(bf) else d_ini
         cur = max(mes_ini, d_ini)
         fin = min(mes_fin, d_fin)
-        tipo_b = limpio(b.get("tipo")) or "Bloqueo"
+        tipo_b = (limpio(b.get("tipo")) or "Bloqueo").capitalize()
         mot_b = limpio(b.get("motivo")) or ""
         while cur <= fin:
             filas.append({
@@ -1453,6 +1517,7 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .ev-prog { background: #e6ebf3; color: #405474; }
 .ev-real { background: #e3f4ee; color: #1e896f; }
 .ev-canc { background: #fff2f0; color: #b8211a; }
+.ev-ent { background: #fff6e5; color: #a15c00; border-left: 3px solid #f2d900; font-weight: 600; }
 .ev-mas { font-size: 10px; color: #5b6472; }
 .mes-t { font-size: 20px; font-weight: 600; color: #20243c; text-align: center; padding-top: 8px; }
 
@@ -3084,15 +3149,15 @@ def pg_personal():
 
     with c2:
         with st.container(key="panel_pers_bloqueo"):
-            panel_cab("Bloquear horario", "Registra bloqueos y reagenda automáticamente las sesiones afectadas.")
+            panel_cab("Bloquear horario", "Registra bloqueos (00:00 a 00:00 = todo el día) y reagenda sesiones afectadas.")
             btipo = st.selectbox("Tipo de bloqueo", TIPOS_BLOQUEO, key="blq_tipo")
             bmot = st.text_input("Motivo", key="blq_mot", placeholder="Ej: Vacaciones, trámite médico o reunión")
             ba, bb = st.columns(2)
             bf_ini = ba.date_input("Desde", value=hoy, format="DD/MM/YYYY", key="blq_fini")
             bf_fin = bb.date_input("Hasta", value=hoy, format="DD/MM/YYYY", key="blq_ffin")
             bh1, bh2 = st.columns(2)
-            bhi = bh1.time_input("Hora inicio", value=time(9, 0), key="blq_hi")
-            bhf = bh2.time_input("Hora fin", value=time(18, 0), key="blq_hf")
+            bhi = bh1.time_input("Hora inicio", value=time(0, 0), key="blq_hi")
+            bhf = bh2.time_input("Hora fin", value=time(0, 0), key="blq_hf")
             if st.button("Registrar bloqueo", type="primary", icon=":material/block:", key="btn_reg_blq", use_container_width=True):
                 if bf_fin >= bf_ini:
                     try:
@@ -3192,9 +3257,7 @@ def pg_personal():
                 v_blq["Desde"] = v_blq["fecha_inicio"].map(fecha_txt)
                 v_blq["Hasta"] = v_blq["fecha_fin"].map(fecha_txt)
                 v_blq["Horario"] = v_blq.apply(
-                    lambda r: formato_rango_horario(
-                        hora_txt(r["hora_inicio"]), hora_txt(r["hora_fin"]), fallback_todo_dia=True
-                    ),
+                    lambda r: formato_rango_bloqueo(hora_txt(r["hora_inicio"]), hora_txt(r["hora_fin"])),
                     axis=1,
                 )
                 st.dataframe(
@@ -3251,16 +3314,31 @@ def pg_calendario():
                     lista = sorted(por_dia.get(dia.day, []), key=lambda r: str(r["hora_inicio"]))
                     for r in lista[:3]:
                         cat = r["categoria"]
-                        cl = "ev-real" if cat == "Tutoría" else "ev-canc" if cat == "Bloqueo" else "ev-prog"
-                        rango_h = formato_rango_horario(r["hora_inicio"], r["hora_fin"])
+                        if cat == "Tutoría":
+                            cl = "ev-real"
+                        elif cat == "Bloqueo":
+                            cl = "ev-canc"
+                        elif cat == "Entrega":
+                            cl = "ev-ent"
+                        else:
+                            cl = "ev-prog"
+                        rango_h = (
+                            formato_rango_bloqueo(r["hora_inicio"], r["hora_fin"])
+                            if cat == "Bloqueo"
+                            else formato_rango_horario(r["hora_inicio"], r["hora_fin"])
+                        )
                         h_lbl = f"[{rango_h}] " if rango_h else ""
                         evs += f'<div class="ev {cl}">{esc(h_lbl)}{esc(r["titulo"])}</div>'
                     if len(lista) > 3:
                         evs += f'<div class="ev-mas">+{len(lista) - 3} más</div>'
                 html_cal += f'<div class="{clase}"><div class="dn">{dia.day}</div>{evs}</div>'
         md(html_cal + "</div>")
-        md('<div class="ctx">Leyenda: <span class="badge b-term">Tutoría</span> '
-           '<span class="badge b-curso">Bloque de trabajo / Entrega</span> <span class="badge b-alta">Bloqueo</span></div>')
+        md(
+            '<div class="ctx">Leyenda: <span class="badge b-term">Tutoría</span> '
+            '<span class="badge b-curso">Bloque de trabajo / Proyecto</span> '
+            '<span class="badge b-media">Entrega</span> '
+            '<span class="badge b-alta">Bloqueo</span></div>'
+        )
 
     with st.container(key="panel_cal_lista"):
         panel_cab(f"Agenda de {MESES[m - 1]} de {y}", f"{len(ev_df)} eventos en el mes")
@@ -3270,7 +3348,11 @@ def pg_calendario():
             t = ev_df.sort_values(["fecha", "hora_inicio"]).copy()
             t["Fecha"] = t["fecha"].dt.strftime("%d/%m/%Y")
             t["Horario"] = t.apply(
-                lambda r: formato_rango_horario(r["hora_inicio"], r["hora_fin"], fallback_todo_dia=(r["categoria"] == "Bloqueo")),
+                lambda r: (
+                    formato_rango_bloqueo(r["hora_inicio"], r["hora_fin"])
+                    if r["categoria"] == "Bloqueo"
+                    else formato_rango_horario(r["hora_inicio"], r["hora_fin"], fallback_todo_dia=False)
+                ),
                 axis=1,
             )
             st.dataframe(
