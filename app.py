@@ -1114,7 +1114,30 @@ CSS = """
 [data-testid="stSidebarContent"] { padding: 28px 20px; }
 [data-testid="stSidebarUserContent"] { padding: 0 !important; width: 100% !important; }
 [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 6px; align-items: stretch !important; }
-[data-testid="stSidebar"] [data-testid="stImage"] { display: flex; justify-content: center; margin-bottom: 14px; }
+[data-testid="stSidebar"] [data-testid="stImage"] {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    margin: 0 auto 14px;
+}
+[data-testid="stSidebar"] [data-testid="stImage"] img {
+    display: block;
+    margin: 0 auto;
+}
+.st-key-logo_sidebar {
+    width: 100%;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+}
+.st-key-logo_sidebar [data-testid="stVerticalBlock"] {
+    width: 100%;
+    align-items: center;
+}
+.st-key-logo_sidebar [data-testid="stImage"] {
+    margin: 0 auto 14px;
+}
 .admin-id {
     display: flex; align-items: center; justify-content: flex-start;
     gap: 12px; width: 100%; box-sizing: border-box;
@@ -1353,6 +1376,14 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .st-key-card_login [data-testid="stForm"] { border: none !important; padding: 0 !important; background: transparent !important; }
 .st-key-card_login [data-testid="stWidgetLabel"] p { color: #f2d900 !important; font-weight: 600; }
 .st-key-card_login input { height: 52px; }
+.st-key-li_clave_admin button,
+.st-key-li_clave_cliente button {
+    color: #405474 !important;
+}
+.st-key-li_clave_admin button span,
+.st-key-li_clave_cliente button span {
+    color: #405474 !important;
+}
 .st-key-card_login [data-testid="stBaseButton-primaryFormSubmit"] { background: #fff !important; color: #131e3a !important; height: 52px; min-height: 52px; width: 100%; border-radius: 12px !important; border: none !important; }
 .st-key-card_login [data-testid="stBaseButton-primaryFormSubmit"] p { color: #131e3a !important; font-size: 14px !important; font-weight: 600; }
 .st-key-card_login [data-testid="stBaseButton-secondary"] { background: transparent !important; border: none !important; color: #c9d9ee !important; box-shadow: none; }
@@ -1721,7 +1752,8 @@ def pg_login(rol: str):
 def sidebar_admin():
     with st.sidebar:
         if LOGO_PATH.exists():
-            st.image(str(LOGO_PATH), width=112)
+            with st.container(key="logo_sidebar"):
+                st.image(str(LOGO_PATH), width=112)
         md(f'<div class="admin-id">{svg("shield", 14, NAVY)}<span>ADMINISTRACIÓN</span></div>')
         for pid, nombre, icono in NAV_ADMIN:
             st.button(
