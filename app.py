@@ -2248,6 +2248,17 @@ CLIENTES_DEMO_5 = [
 ]
 
 
+def parsear_rut_chileno(rut_raw: str | None) -> str | None:
+    """Acepta RUT con o sin puntos/guion y con DV 0-9 o K; devuelve formato 12.345.678-9."""
+    limpio_rut = re.sub(r"[^0-9kK]", "", (rut_raw or "").strip().upper())
+    if len(limpio_rut) < 8 or len(limpio_rut) > 10:
+        return None
+    cuerpo, dv = limpio_rut[:-1], limpio_rut[-1]
+    if not cuerpo.isdigit() or not re.fullmatch(r"[0-9K]", dv):
+        return None
+    return norm_rut(limpio_rut)
+
+
 def sincronizar_clientes_sheets():
     try:
         df = leer_clientes_sheets()
@@ -2276,9 +2287,9 @@ def sincronizar_clientes_sheets():
             if not rut_raw and not nombre and not correo:
                 continue
 
-            rut_nums = solo_8_o_9_numeros(rut_raw)
-            if not rut_nums:
-                errores.append(f"Fila {idx + 2}: el RUT debe tener solo 8 o 9 números ({rut_raw or 'vacío'}).")
+            rut_formateado = parsear_rut_chileno(rut_raw)
+            if not rut_formateado:
+                errores.append(f"Fila {idx + 2}: RUT inválido ({rut_raw or 'vacío'}).")
                 continue
             if not nombre:
                 errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
@@ -2293,7 +2304,7 @@ def sincronizar_clientes_sheets():
                 comuna = None
 
             payload = {
-                "rut": formatear_rut_sin_dv(rut_nums),
+                "rut": rut_formateado,
                 "nombre_cliente": nombre,
                 "nombre_empresa": empresa,
                 "correo_cliente": correo,
@@ -2352,11 +2363,11 @@ def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
         if tabla == "cliente":
             rut_val = limpio(fila.get("rut"))
             if rut_val:
-                rut_nums = solo_8_o_9_numeros(str(rut_val))
-                if not rut_nums:
-                    errores.append(f"Fila {n}: el RUT «{rut_val}» debe tener solo 8 o 9 números.")
+                rut_formateado = parsear_rut_chileno(str(rut_val))
+                if not rut_formateado:
+                    errores.append(f"Fila {n}: el RUT «{rut_val}» no es válido.")
                 else:
-                    rut_cmp = limpia_rut_cmp(formatear_rut_sin_dv(rut_nums))
+                    rut_cmp = limpia_rut_cmp(rut_formateado)
                     if rut_cmp in ruts_vistos:
                         errores.append(f"Fila {n}: el RUT «{rut_val}» está duplicado en la planilla.")
                     if rut_cmp in ruts_db:
@@ -2409,10 +2420,9 @@ def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
         if tabla == "cliente":
             r.pop("id_cliente", None)
             if r.get("rut"):
-                r["rut"] = formatear_rut_sin_dv(r["rut"])
+                r["rut"] = parsear_rut_chileno(r["rut"])
         out.append(r)
     return out
-
 
 def registrar_carga_log(nombre_archivo: str, tipo_plantilla: str, estado_carga: str, filas_total: int, errores: list[str]):
     try:
