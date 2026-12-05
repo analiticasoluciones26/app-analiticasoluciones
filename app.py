@@ -31,7 +31,7 @@ from supabase import Client, create_client
 #  CONFIGURACIÓN  (alineada con el esquema real de Supabase)
 # ══════════════════════════════════════════════════════════════════════
 BASE_DIR = Path(__file__).parent
-LOGO_PATH = BASE_DIR / "assets" / "logo.png"
+LOGO_PATH = BASE_DIR / "assets" / "logoAS.png"
 
 ESTADO_POR_INICIAR = "pausado"
 ESTADO_EN_CURSO = "activo"
@@ -1627,6 +1627,12 @@ def pg_inicio():
 
 def pg_login(rol: str):
     es_admin = rol == "admin"
+    if ss.get("_login_rol_activo") != rol:
+        ss["_login_rol_activo"] = rol
+        ss["li_correo"] = ""
+        ss["li_clave"] = ""
+        ss["login_error"] = None
+
     cabecera_auth()
     error = ss.get("login_error") == rol
     if error:
@@ -1643,7 +1649,7 @@ def pg_login(rol: str):
             md(
                 f'<div class="pres"><div class="tile">{svg("user", 26)}</div>'
                 '<span class="eb">ACCESO DE CLIENTE</span><h2>Tu espacio te espera</h2>'
-                '<p>Ingresa tu RUT (solo 7 u 8 números) para consultar tus proyectos y avances.</p></div>'
+                '<p>Ingresa tu RUT para consultar tus proyectos y avances.</p></div>'
             )
         dos_p = ":" if error else ""
         with st.form(f"form_login_{rol}"):
@@ -1658,15 +1664,17 @@ def pg_login(rol: str):
                 )
             else:
                 ident = st.text_input(
-                    f"RUT (7 u 8 números){dos_p}", key="li_correo",
-                    placeholder="Ej: 1234567 o 12345678",
+                    f"RUT{dos_p}",
+                    key="li_correo",
+                    max_chars=12,
+                    placeholder="Ej: 12.345.678-9",
                 )
                 clave = ""
             if error:
                 texto = (
                     "RUT o contraseña inválidos. Revise sus credenciales."
                     if es_admin else
-                    "Ingresa un RUT de 7 u 8 números registrado en el sistema."
+                    "Ingresa un RUT válido con puntos y guion (Ej: 12.345.678-9) registrado en el sistema."
                 )
                 md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto)}</span></div>')
             enviar = st.form_submit_button("Acceder a mi espacio", type="primary",
@@ -1680,6 +1688,7 @@ def pg_login(rol: str):
         ok = login_admin(ident or "", clave or "") if es_admin else login_cliente(ident or "")
         if ok:
             ss["login_error"] = None
+            ss["li_correo"] = ""
             ss["pantalla"] = "dashboard" if es_admin else "cliente_inicio"
             invalidar()
         else:
@@ -2100,6 +2109,69 @@ CLIENTES_DEMO_5 = [
     },
 ]
 
+def sincronizar_clientes_sheets():
+    try:
+        df = leer_clientes_sheets()
+        if df.empty:
+            st.warning("La hoja de Google Sheets no tiene filas de clientes.")
+            return
+
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        requeridas = {"rut", "nombre_cliente", "correo_cliente"}
+        if not requeridas.issubset(set(df.columns)):
+            st.error(f"Faltan columnas obligatorias en la hoja: {', '.join(sorted(requeridas - set(df.columns)))}")
+            return
+
+        procesados = 0
+        errores = []
+
+        for idx, fila in df.iterrows():
+            rut_raw = str(fila.get("rut", "")).strip()
+            nombre = str(fila.get("nombre_cliente", "")).strip()
+            correo = str(fila.get("correo_cliente", "")).strip()
+            empresa = str(fila.get("nombre_empresa", "")).strip() or None
+            tel = str(fila.get("telefono_cliente", "")).strip() or None
+            region = str(fila.get("region_cliente", "")).strip() or None
+            comuna = str(fila.get("comuna_cliente", "")).strip() or None
+
+            if not rut_raw and not nombre and not correo:
+                continue
+
+            rut_nums = solo_8_o_9_numeros(rut_raw)
+            if not rut_nums:
+                errores.append(f"Fila {idx + 2}: el RUT debe tener solo 8 o 9 números ({rut_raw or 'vacío'}).")
+                continue
+            if not nombre:
+                errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
+                continue
+            if not valida_correo(correo):
+                errores.append(f"Fila {idx + 2}: correo inválido ({correo}).")
+                continue
+            if tel and not valida_telefono(tel):
+                errores.append(f"Fila {idx + 2}: teléfono inválido ({tel}).")
+                continue
+            if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
+                comuna = None
+
+            payload = {
+                "rut": formatear_rut_sin_dv(rut_nums),
+                "nombre_cliente": nombre,
+                "nombre_empresa": empresa,
+                "correo_cliente": correo,
+                "telefono_cliente": tel,
+                "region_cliente": region,
+                "comuna_cliente": comuna,
+            }
+            sb().table("cliente").upsert(payload, on_conflict="rut").execute()
+            procesados += 1
+
+        if procesados > 0:
+            invalidar()
+            st.success(f"Se sincronizaron {procesados} cliente(s) desde Google Sheets.")
+        if errores:
+            st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
+    except Exception as e:  # noqa: BLE001
+        st.error(f"No se pudo sincronizar desde Google Sheets: {e}")
 
 def plantilla_excel(destino: str) -> bytes:
     cfg = PLANILLAS[destino]
@@ -2140,15 +2212,16 @@ def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
         if tabla == "cliente":
             rut_val = limpio(fila.get("rut"))
             if rut_val:
-                rut_dig = solo_7_u_8_digitos(str(rut_val))
-                if not rut_dig:
-                    errores.append(f"Fila {n}: el RUT «{rut_val}» debe tener solo 7 u 8 números.")
+                rut_nums = solo_8_o_9_numeros(str(rut_val))
+                if not rut_nums:
+                    errores.append(f"Fila {n}: el RUT «{rut_val}» debe tener solo 8 o 9 números.")
                 else:
-                    if rut_dig in ruts_vistos:
+                    rut_cmp = limpia_rut_cmp(formatear_rut_sin_dv(rut_nums))
+                    if rut_cmp in ruts_vistos:
                         errores.append(f"Fila {n}: el RUT «{rut_val}» está duplicado en la planilla.")
-                    if rut_dig in ruts_db:
+                    if rut_cmp in ruts_db:
                         errores.append(f"Fila {n}: el RUT «{rut_val}» ya existe en la base de datos.")
-                    ruts_vistos.add(rut_dig)
+                    ruts_vistos.add(rut_cmp)
             mail_val = limpio(fila.get("correo_cliente"))
             if mail_val and not valida_correo(str(mail_val)):
                 errores.append(f"Fila {n}: el correo «{mail_val}» no es válido.")
@@ -2172,8 +2245,6 @@ def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
                 except (TypeError, ValueError):
                     errores.append(f"Fila {n}: «{c}» debe ser un número.")
     return errores
-
-
 def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
     cols = cfg["obligatorias"] + cfg["opcionales"]
     out = []
@@ -2566,7 +2637,12 @@ def pg_clientes():
             st.text_input("Nombre del cliente *", key="nc_nombre", placeholder="Nombre y apellido")
             mensaje_error("nc_nombre")
         with b:
-            st.text_input("RUT (7 u 8 números) *", key="nc_rut", placeholder="Ej: 1234567 o 12345678")
+            st.text_input(
+                "RUT (8 o 9 números) *",
+                key="nc_rut",
+                max_chars=9,
+                placeholder="Ej: 220141322",
+            )
             mensaje_error("nc_rut")
         a, b = st.columns(2)
         with a:
