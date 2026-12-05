@@ -444,7 +444,11 @@ def logo_html(size: int = 72) -> str:
 
 def ir(pantalla: str):
     ss["pantalla"] = pantalla
-    for k in ("errores", "resultado", "resultado_cli", "resultado_pf", "planilla_estado", "resultado_msg"):
+    for k in (
+        "errores", "resultado", "resultado_cli", "resultado_pf",
+        "planilla_estado", "resultado_msg", "login_error",
+        "li_correo_admin", "li_clave_admin", "li_correo_cliente",
+    ):
         ss.pop(k, None)
 
 
@@ -1627,16 +1631,13 @@ def pg_inicio():
 
 def pg_login(rol: str):
     es_admin = rol == "admin"
-    if ss.get("_login_rol_activo") != rol:
-        ss["_login_rol_activo"] = rol
-        ss["li_correo"] = ""
-        ss["li_clave"] = ""
-        ss["login_error"] = None
+    k_correo = f"li_correo_{rol}"
+    k_clave = f"li_clave_{rol}"
 
     cabecera_auth()
     error = ss.get("login_error") == rol
     if error:
-        st.markdown(css_errores({"li_correo": 1, "li_clave": 1}), unsafe_allow_html=True)
+        st.markdown(css_errores({k_correo: 1, k_clave: 1}), unsafe_allow_html=True)
 
     with st.container(key="card_login"):
         if es_admin:
@@ -1655,17 +1656,17 @@ def pg_login(rol: str):
         with st.form(f"form_login_{rol}"):
             if es_admin:
                 ident = st.text_input(
-                    f"RUT{dos_p}", key="li_correo",
+                    f"RUT{dos_p}", key=k_correo,
                     placeholder="Ej: 12.345.678-9",
                 )
                 clave = st.text_input(
-                    f"Contraseña{dos_p}", key="li_clave", type="password",
+                    f"Contraseña{dos_p}", key=k_clave, type="password",
                     placeholder="Introduce tu contraseña",
                 )
             else:
                 ident = st.text_input(
                     f"RUT{dos_p}",
-                    key="li_correo",
+                    key=k_correo,
                     max_chars=12,
                     placeholder="Ej: 12.345.678-9",
                 )
@@ -1688,7 +1689,6 @@ def pg_login(rol: str):
         ok = login_admin(ident or "", clave or "") if es_admin else login_cliente(ident or "")
         if ok:
             ss["login_error"] = None
-            ss["li_correo"] = ""
             ss["pantalla"] = "dashboard" if es_admin else "cliente_inicio"
             invalidar()
         else:
