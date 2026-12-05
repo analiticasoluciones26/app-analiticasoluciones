@@ -352,6 +352,16 @@ def hora_txt(x) -> str:
     return "" if x is None else str(x)[:5]
 
 
+def formato_rango_horario(h_ini: str | None, h_fin: str | None, fallback_todo_dia: bool = False) -> str:
+    hi = (h_ini or "").strip()
+    hf = (h_fin or "").strip()
+    if hi and hf:
+        return f"{hi} – {hf}"
+    if hi:
+        return hi
+    return "Todo el día" if fallback_todo_dia else ""
+
+
 def entero(x):
     x = limpio(x)
     try:
@@ -536,7 +546,7 @@ def mapa_etapas() -> tuple[dict[int, tuple[str, int]], dict[str, int]]:
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  AGENDA · reparto de horas de trabajo por proyecto  (RF10 · RF11)
+#  AGENDA · reparto de horas de trabajo por proyecto (prioridad y urgencia)
 # ══════════════════════════════════════════════════════════════════════
 DURACION_SESION_MIN = 120
 SESIONES_MAX_SEMANA = 7
@@ -581,9 +591,33 @@ def _hora_sql(m: int) -> str:
     return f"{m // 60:02d}:{m % 60:02d}:00"
 
 
+def peso_prioridad_urgencia(p: dict) -> int:
+    """Calcula un puntaje de carga horaria según prioridad (Baja/Media/Alta) y urgencia (1..5)."""
+    prio_map = {"baja": 1, "media": 2, "alta": 3}
+    prio_val = prio_map.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 2)
+    urg_raw = entero(p.get("urgencia"))
+    urg_val = min(max(urg_raw if urg_raw is not None else 3, 1), 5)
+    return prio_val * 10 + urg_val * 2
+
+
+def sesiones_semanales_proyecto(p: dict) -> int:
+    """
+    Determina cuántas sesiones semanales corresponden al proyecto priorizando
+    mayor carga para proyectos con mayor prioridad y urgencia.
+    """
+    base_freq = min(max(entero(p.get("frecuencia")) or 1, 1), SESIONES_MAX_SEMANA)
+    prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
+    urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
+
+    bonus_prio = {"baja": 0, "media": 1, "alta": 2}.get(prio_str, 1)
+    bonus_urg = 1 if urg_val >= 4 else (0 if urg_val >= 2 else -1)
+    cuota = max(1, min(SESIONES_MAX_SEMANA, base_freq + bonus_prio + bonus_urg))
+    return cuota
+
+
 def _leer(tabla: str, col: str | None = None, vals=None, col_fecha: str | None = None,
           desde: date | None = None, hasta: date | None = None, orden: str | None = None) -> list[dict]:
-    """Lee una tabla completa, sin caché, paginando de a 1000 filas (el tope de Supabase por consulta)."""
+    """Lee una tabla completa, sin caché, paginando de a 1000 filas."""
     filas, i = [], 0
     while True:
         q = sb().table(tabla).select("*")
@@ -680,12 +714,12 @@ def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
 
 
 def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: int = DURACION_SESION_MIN):
-    """Reparte las sesiones de un proyecto semana a semana hasta su fecha de término."""
+    """Reparte las sesiones de un proyecto semana a semana según su prioridad y urgencia."""
     inicio = max(_fecha_ag(p.get("fecha_inicio")) or hoy, hoy)
     fin = _fecha_ag(p.get("fecha_termino_estimada"))
     if fin is None or fin < inicio:
         return [], 0
-    freq = min(max(entero(p.get("frecuencia")) or 1, 1), SESIONES_MAX_SEMANA)
+    freq = sesiones_semanales_proyecto(p)
     idp = entero(p.get("id_proyecto"))
     nuevas, esperadas = [], 0
     semana = inicio
@@ -716,8 +750,16 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
     return nuevas, esperadas
 
 
+def limpiar_sesiones_proyecto_finalizado(id_proyecto: int):
+    """Elimina sesiones pendientes/futuras de un proyecto terminado sin modificar su fecha de entrega."""
+    hoy = hoy_agenda()
+    sb().table("sesion_programada").delete().eq("id_proyecto", int(id_proyecto)) \
+        .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
+    invalidar()
+
+
 def agendar_proyectos(ids: list[int]):
-    """RF10 · reparte las horas de trabajo de los proyectos indicados en el calendario."""
+    """Reparte horas de trabajo en el horario laboral dando más carga a mayor prioridad y urgencia."""
     try:
         hoy = hoy_agenda()
         ids = [int(i) for i in ids if entero(i) is not None]
@@ -727,6 +769,9 @@ def agendar_proyectos(ids: list[int]):
         for p in _leer("proyecto", "id_proyecto", ids):
             raw = (limpio(p.get("estado_proyecto")) or "").strip().lower()
             if raw == "cancelado" or norm_estado(raw) == ESTADO_TERMINADO:
+                idp_fin = entero(p.get("id_proyecto"))
+                if idp_fin is not None and norm_estado(raw) == ESTADO_TERMINADO:
+                    limpiar_sesiones_proyecto_finalizado(idp_fin)
                 continue
             (agendables if _fecha_ag(p.get("fecha_termino_estimada")) else sin_fecha).append(p)
         if not agendables:
@@ -741,9 +786,8 @@ def agendar_proyectos(ids: list[int]):
         sb().table("sesion_programada").delete().in_("id_proyecto", ids) \
             .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
 
-        orden_prio = {"alta": 0, "media": 1, "baja": 2}
         agendables.sort(key=lambda p: (
-            orden_prio.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 1),
+            -peso_prioridad_urgencia(p),
             -(entero(p.get("puntaje_prioridad")) or 0),
             _fecha_ag(p.get("fecha_termino_estimada")),
         ))
@@ -766,8 +810,7 @@ def agendar_proyectos(ids: list[int]):
         if esperadas == 0:
             return ("aviso", "No se repartieron horas: la fecha de término ya pasó.")
         faltan = esperadas - len(filas)
-        txt = (f"Se repartieron {len(filas)} sesiones de {DURACION_SESION_MIN / 60:g} h en el calendario "
-               f"hasta la fecha de término.")
+        txt = (f"Se repartieron {len(filas)} sesiones de {DURACION_SESION_MIN / 60:g} h según prioridad y urgencia.")
         if faltan > 0:
             txt += f" {faltan} sesiones no encontraron un horario libre; revisa tu horario de trabajo."
         if sin_fecha:
@@ -775,6 +818,90 @@ def agendar_proyectos(ids: list[int]):
         return ("ok" if faltan == 0 and not sin_fecha else "aviso", txt)
     except Exception as e:  # noqa: BLE001
         return ("aviso", f"No se pudieron repartir las horas en el calendario: {e}")
+
+
+def reagendar_por_bloqueo(fecha_ini: date, fecha_fin: date, hora_ini: time | None, hora_fin: time | None) -> str:
+    """Reagenda en otro horario libre las sesiones programadas afectadas por un bloqueo."""
+    hoy = hoy_agenda()
+    b_ini_m = (hora_ini.hour * 60 + hora_ini.minute) if hora_ini else 0
+    b_fin_m = (hora_fin.hour * 60 + hora_fin.minute) if hora_fin else 1440
+
+    sesiones_rango = _leer("sesion_programada", col_fecha="fecha_sesion", desde=fecha_ini, hasta=fecha_fin, orden="id_sesion")
+    afectadas = []
+    for s in sesiones_rango:
+        if (limpio(s.get("estado_sesion")) or "programada") != "programada":
+            continue
+        sa = _min_ag(s.get("hora_inicio"))
+        sz = _min_ag(s.get("hora_fin"))
+        if sa is None or sz is None:
+            continue
+        if sa < b_fin_m and sz > b_ini_m:
+            afectadas.append(s)
+
+    if not afectadas:
+        return "Bloqueo registrado sin sesiones afectadas que reagendar."
+
+    ids_afectados = [entero(s.get("id_sesion")) for s in afectadas if entero(s.get("id_sesion")) is not None]
+    for ids_s in ids_afectados:
+        sb().table("sesion_programada").delete().eq("id_sesion", ids_s).execute()
+
+    proy_ids = sorted({entero(s.get("id_proyecto")) for s in afectadas if entero(s.get("id_proyecto")) is not None})
+    proyectos_map = {
+        entero(p.get("id_proyecto")): p
+        for p in _leer("proyecto", "id_proyecto", proy_ids)
+        if entero(p.get("id_proyecto")) is not None
+    }
+    horarios = _leer("horario_trabajo")
+    if not [h for h in horarios if h.get("activo") is not False]:
+        invalidar()
+        return f"Se eliminaron {len(afectadas)} sesión(es) bloqueada(s), pero no hay horario laboral activo para reagendar."
+
+    max_fin = max(
+        [_fecha_ag(p.get("fecha_termino_estimada")) or (fecha_fin + timedelta(days=30)) for p in proyectos_map.values()]
+        + [fecha_fin + timedelta(days=30)]
+    )
+    ocu = ocupacion(
+        hoy, max_fin,
+        _leer("bloqueo_horario"), _leer("tutoria"), _leer("tutoria_horario"),
+        _leer("sesion_programada", col_fecha="fecha_sesion", desde=hoy, hasta=max_fin, orden="id_sesion"),
+    )
+
+    afectadas.sort(key=lambda s: -peso_prioridad_urgencia(proyectos_map.get(entero(s.get("id_proyecto")), {})))
+    reagendadas = 0
+    for s in afectadas:
+        idp = entero(s.get("id_proyecto"))
+        p = proyectos_map.get(idp, {})
+        f_orig = _fecha_ag(s.get("fecha_sesion")) or hoy
+        f_lim = _fecha_ag(p.get("fecha_termino_estimada")) or max_fin
+        dur = max(DURACION_SESION_MIN, (_min_ag(s.get("hora_fin")) or 0) - (_min_ag(s.get("hora_inicio")) or 0))
+
+        cur = max(f_orig, hoy)
+        hueco_hallado = None
+        while cur <= f_lim:
+            h_libre = hueco_libre(cur, dur, horarios, ocu)
+            if h_libre:
+                hueco_hallado = (cur, h_libre)
+                break
+            cur += timedelta(days=1)
+
+        if hueco_hallado:
+            d_new, (a_new, z_new) = hueco_hallado
+            ocu.setdefault(d_new, []).append((a_new, z_new))
+            sb().table("sesion_programada").insert({
+                "id_proyecto": idp,
+                "fecha_sesion": d_new.isoformat(),
+                "hora_inicio": _hora_sql(a_new),
+                "hora_fin": _hora_sql(z_new),
+                "estado_sesion": "programada",
+            }).execute()
+            reagendadas += 1
+
+    invalidar()
+    sin_hueco = len(afectadas) - reagendadas
+    msg = f"Bloqueo registrado: {reagendadas} sesión(es) reagendada(s) en otro horario libre."
+    if sin_hueco > 0:
+        msg += f" {sin_hueco} sesión(es) no encontraron hueco disponible."
+    return msg
 
 
 def sesiones_mes(anio: int, mes: int) -> list[dict]:
@@ -831,13 +958,14 @@ def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, eta
 
 
 def sincronizar_estado_por_etapas(idp: int, orden_max: int):
-    """Mantiene coherente estado_proyecto con las etapas completadas."""
+    """Mantiene coherente estado_proyecto con las etapas completadas y limpia sesiones al finalizar."""
     try:
         if orden_max >= len(ETAPAS_PROYECTO):
             sb().table("proyecto").update({
                 "estado_proyecto": ESTADO_TERMINADO,
                 "fecha_termino_real": date.today().isoformat(),
             }).eq("id_proyecto", idp).execute()
+            limpiar_sesiones_proyecto_finalizado(idp)
         elif orden_max >= 1:
             p_cur = sb().table("proyecto").select("estado_proyecto").eq("id_proyecto", idp).execute().data or []
             est_actual = norm_estado(p_cur[0].get("estado_proyecto")) if p_cur else ESTADO_POR_INICIAR
@@ -969,8 +1097,10 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
             cur += timedelta(days=1)
 
     proy = consulta("proyecto")
-    nombres_proy = {entero(p.get("id_proyecto")): limpio(p.get("nombre_proyecto")) or "Proyecto"
-                    for p in proy.to_dict("records") if entero(p.get("id_proyecto")) is not None}
+    nombres_proy = {
+        entero(p.get("id_proyecto")): limpio(p.get("nombre_proyecto")) or "Proyecto"
+        for p in proy.to_dict("records") if entero(p.get("id_proyecto")) is not None
+    }
     for s in sesiones_mes(anio, mes):
         if (limpio(s.get("estado_sesion")) or "programada") == "cancelada":
             continue
@@ -986,7 +1116,7 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
             "titulo": f"{cod} · {nombres_proy.get(idp, 'Proyecto')}",
             "categoria": "Sesión de trabajo",
             "detalle": "Pendiente de reprogramar" if s.get("estado_sesion") == "pendiente_reprogramacion"
-                       else f"Proyecto {cod}",
+                       else f"Bloque de trabajo · {cod}",
         })
 
     for p in proy.to_dict("records"):
@@ -1007,9 +1137,9 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
                 "fecha": pd.Timestamp(ft.date()),
                 "hora_inicio": "18:00",
                 "hora_fin": "",
-                "titulo": f"Entrega est.: {nom_p}",
+                "titulo": f"Entrega: {nom_p}",
                 "categoria": "Entrega",
-                "detalle": "Término estimado",
+                "detalle": "Fecha de entrega",
             })
 
     if not filas:
@@ -1742,7 +1872,7 @@ def lista_proyectos(df: pd.DataFrame):
             f'<div class="sub">{sub_proy}</div></div>'
             f'<div>{esc(limpio(r["tipo_proyecto"]) or "—")}</div>'
             f'<div>{badge_estado(r["estado"])}</div><div>{badge_prioridad(r["prioridad_proyecto"])}</div>'
-            f'<div><div>{fecha_txt(r["fecha_inicio"])}</div><div class="sub">Término est. {fecha_txt(r["fecha_termino_estimada"])}</div></div>'
+            f'<div><div>{fecha_txt(r["fecha_inicio"])}</div><div class="sub">Entrega {fecha_txt(r["fecha_termino_estimada"])}</div></div>'
             f'<div>{clp(r["presupuesto_n"]) if r["presupuesto_n"] else "—"}</div>'
             f'<div><div class="barra"><i style="width:{av:.0f}%"></i></div><div class="sub">{av:.0f} %</div></div></div>'
         )
@@ -1921,7 +2051,14 @@ def registrar_proyecto():
                     sb().table("proyecto_etapa").insert(filas_et).execute()
                 except Exception:  # noqa: BLE001
                     pass
-        agenda = agendar_proyectos([nuevo_id_proy]) if nuevo_id_proy is not None else None
+        if nuevo_id_proy is not None:
+            if estado_final == ESTADO_TERMINADO:
+                limpiar_sesiones_proyecto_finalizado(nuevo_id_proy)
+                agenda = ("ok", "Proyecto registrado como terminado; se conservó su fecha de entrega sin sesiones sobrantes.")
+            else:
+                agenda = agendar_proyectos([nuevo_id_proy])
+        else:
+            agenda = None
         invalidar()
         limpiar_registro()
         texto_ok = "El proyecto se registró correctamente."
@@ -1983,7 +2120,7 @@ def pg_registrar():
         with b:
             selectbox_op("Prioridad del proyecto :gray[*]", "f_prioridad", PRIORIDADES, "Selecciona una opción")
         with c3:
-            selectbox_op("Frecuencia (opcional)", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+            selectbox_op("Frecuencia base (opcional)", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
 
         a, b, c3, d = st.columns([288, 248, 248, 248])
         with a:
@@ -1997,8 +2134,7 @@ def pg_registrar():
         with d:
             selectbox_op("Factibilidad (opcional)", "f_factibilidad", ESCALA_1_5, "Selecciona un valor del 1 al 5")
 
-        md('<div class="ayuda">Evalúa cada criterio del 1 al 5, donde 1 representa el nivel más bajo y 5 el más alto. '
-           'El puntaje de prioridad se calculará automáticamente.</div>')
+        md('<div class="ayuda">Mayor prioridad y urgencia asignan más horas de trabajo en el horario laboral.</div>')
         crit = [ss.get(k) for k in ("f_frecuencia", "f_impacto", "f_urgencia", "f_factibilidad")]
         if all(x is not None for x in crit):
             md(f'<div class="aviso">{svg("info", 18)}Puntaje de prioridad estimado: <b>{sum(crit)}</b> de 20.</div>')
@@ -2022,9 +2158,9 @@ def pg_registrar():
             st.date_input("Fecha de inicio :gray[*]", key="f_inicio", value=date.today(), format="DD/MM/YYYY")
             mensaje_error("f_inicio")
         with b:
-            st.date_input("Fecha de término estimada (opcional)", key="f_termino", value=None, format="DD/MM/YYYY")
+            st.date_input("Fecha de entrega / término estimada (opcional)", key="f_termino", value=None, format="DD/MM/YYYY")
             mensaje_error("f_termino")
-        md('<div class="ayuda">La fecha de término debe ser igual o posterior a la fecha de inicio.</div>')
+        md('<div class="ayuda">La fecha de entrega debe ser igual o posterior a la fecha de inicio.</div>')
         a, _ = st.columns(2)
         with a:
             st.text_input("Presupuesto (opcional)", key="f_presupuesto")
@@ -2449,7 +2585,7 @@ def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
 
     cod = f"PRJ-{idp:03d}" if idp is not None else "PRJ"
     pres_txt = clp(r["presupuesto_n"]) if r["presupuesto_n"] else "$0"
-    f_entrega = fecha_corta_txt(r.get("fecha_termino_real") or r.get("fecha_termino_estimada"))
+    f_entrega = fecha_corta_txt(r.get("fecha_termino_estimada") or r.get("fecha_termino_real"))
     et_header = dict(ETAPAS_PROYECTO).get(siguiente_orden, et_act)
 
     with st.container(key=f"panel_proy_card_{idp}"):
@@ -2697,7 +2833,7 @@ def pg_clientes():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Tutorías (RF13)
+#  ADMINISTRACIÓN · Tutorías
 # ══════════════════════════════════════════════════════════════════════
 def pg_tutorias():
     hoy = date.today()
@@ -2794,14 +2930,14 @@ def pg_tutorias():
                             "Inicio": fecha_txt(r.get("fecha_inicio")),
                             "Término": fecha_txt(r.get("fecha_fin")),
                             "Día": dia_lbl,
-                            "Horario": f"{hora_txt(h.get('hora_inicio'))} – {hora_txt(h.get('hora_fin'))}",
+                            "Horario": formato_rango_horario(hora_txt(h.get("hora_inicio")), hora_txt(h.get("hora_fin"))),
                         })
             st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
     pie_admin()
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Personal (RF15, RF16, RF18)
+#  ADMINISTRACIÓN · Personal
 # ══════════════════════════════════════════════════════════════════════
 def pg_personal():
     hoy = date.today()
@@ -2860,7 +2996,7 @@ def pg_personal():
 
     with c2:
         with st.container(key="panel_pers_bloqueo"):
-            panel_cab("Bloquear horario", "Registra ausencias personales, vacaciones o bloques ocupados.")
+            panel_cab("Bloquear horario", "Registra bloqueos y reagenda automáticamente las sesiones afectadas.")
             btipo = st.selectbox("Tipo de bloqueo", TIPOS_BLOQUEO, key="blq_tipo")
             bmot = st.text_input("Motivo", key="blq_mot", placeholder="Ej: Vacaciones, trámite médico o reunión")
             ba, bb = st.columns(2)
@@ -2880,9 +3016,10 @@ def pg_personal():
                             "hora_inicio": bhi.strftime("%H:%M:%S") if bhi else None,
                             "hora_fin": bhf.strftime("%H:%M:%S") if bhf else None,
                         }).execute()
+                        msg_reag = reagendar_por_bloqueo(bf_ini, bf_fin, bhi, bhf)
                         ss["_limpiar_blq_mot"] = True
                         invalidar()
-                        ss["pers_msg"] = ("ok", "Bloqueo de horario registrado correctamente.")
+                        ss["pers_msg"] = ("ok", msg_reag)
                         st.rerun()
                     except Exception as e:  # noqa: BLE001
                         st.error(f"Error al registrar bloqueo: {e}")
@@ -2950,10 +3087,12 @@ def pg_personal():
             else:
                 v_ht = ht_df.copy()
                 v_ht["Día"] = v_ht["dia_semana"].map(lambda x: NUM_A_DIA.get(entero(x), "—"))
-                v_ht["Inicio"] = v_ht["hora_inicio"].map(hora_txt)
-                v_ht["Fin"] = v_ht["hora_fin"].map(hora_txt)
+                v_ht["Horario"] = v_ht.apply(
+                    lambda r: formato_rango_horario(hora_txt(r["hora_inicio"]), hora_txt(r["hora_fin"])),
+                    axis=1,
+                )
                 v_ht["Vigente desde"] = v_ht["vigente_desde"].map(fecha_txt)
-                st.dataframe(v_ht[["Día", "Inicio", "Fin", "Vigente desde", "activo"]].rename(columns={"activo": "Activo"}),
+                st.dataframe(v_ht[["Día", "Horario", "Vigente desde", "activo"]].rename(columns={"activo": "Activo"}),
                              use_container_width=True, hide_index=True)
         with d_b:
             md('<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario registrados</div>')
@@ -2965,7 +3104,9 @@ def pg_personal():
                 v_blq["Desde"] = v_blq["fecha_inicio"].map(fecha_txt)
                 v_blq["Hasta"] = v_blq["fecha_fin"].map(fecha_txt)
                 v_blq["Horario"] = v_blq.apply(
-                    lambda r: f"{hora_txt(r['hora_inicio'])} – {hora_txt(r['hora_fin'])}" if limpio(r.get("hora_inicio")) else "Todo el día",
+                    lambda r: formato_rango_horario(
+                        hora_txt(r["hora_inicio"]), hora_txt(r["hora_fin"]), fallback_todo_dia=True
+                    ),
                     axis=1,
                 )
                 st.dataframe(
@@ -2997,7 +3138,7 @@ def pg_calendario():
     ss.setdefault("cal_y", hoy.year)
     ss.setdefault("cal_m", hoy.month)
     y, m = ss["cal_y"], ss["cal_m"]
-    encabezado("Calendario", "Horas de trabajo de cada proyecto (id y nombre), tutorías, bloqueos e hitos.")
+    encabezado("Calendario", "Bloques de trabajo con hora de inicio y término, tutorías, bloqueos y entregas.")
 
     ev_df = eventos_calendario_df(y, m)
 
@@ -3023,14 +3164,15 @@ def pg_calendario():
                     for r in lista[:3]:
                         cat = r["categoria"]
                         cl = "ev-real" if cat == "Tutoría" else "ev-canc" if cat == "Bloqueo" else "ev-prog"
-                        h_lbl = f'{r["hora_inicio"]} ' if r["hora_inicio"] else ""
+                        rango_h = formato_rango_horario(r["hora_inicio"], r["hora_fin"])
+                        h_lbl = f"[{rango_h}] " if rango_h else ""
                         evs += f'<div class="ev {cl}">{esc(h_lbl)}{esc(r["titulo"])}</div>'
                     if len(lista) > 3:
                         evs += f'<div class="ev-mas">+{len(lista) - 3} más</div>'
                 html_cal += f'<div class="{clase}"><div class="dn">{dia.day}</div>{evs}</div>'
         md(html_cal + "</div>")
         md('<div class="ctx">Leyenda: <span class="badge b-term">Tutoría</span> '
-           '<span class="badge b-curso">Sesión de proyecto / Entrega</span> <span class="badge b-alta">Bloqueo</span></div>')
+           '<span class="badge b-curso">Bloque de trabajo / Entrega</span> <span class="badge b-alta">Bloqueo</span></div>')
 
     with st.container(key="panel_cal_lista"):
         panel_cab(f"Agenda de {MESES[m - 1]} de {y}", f"{len(ev_df)} eventos en el mes")
@@ -3040,7 +3182,7 @@ def pg_calendario():
             t = ev_df.sort_values(["fecha", "hora_inicio"]).copy()
             t["Fecha"] = t["fecha"].dt.strftime("%d/%m/%Y")
             t["Horario"] = t.apply(
-                lambda r: f'{r["hora_inicio"]} – {r["hora_fin"]}' if r["hora_fin"] else (r["hora_inicio"] or "Todo el día"),
+                lambda r: formato_rango_horario(r["hora_inicio"], r["hora_fin"], fallback_todo_dia=(r["categoria"] == "Bloqueo")),
                 axis=1,
             )
             st.dataframe(
