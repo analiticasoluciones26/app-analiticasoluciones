@@ -1683,11 +1683,35 @@ div[data-baseweb="select"] div { font-size: 13px; }
     .proy-meta { grid-template-columns: 1fr; }
     .block-container, [data-testid="stMainBlockContainer"] { padding: 18px 16px 20px 16px !important; }
     .st-key-card_elige, .st-key-card_login { padding: 24px !important; }
+    .auth-head { flex-wrap: wrap; height: auto; gap: 10px; padding-bottom: 12px; }
+    .auth-head .marca-t { font-size: 20px; }
+    .cli-head .marca-t { font-size: 17px; }
 }
-.st-key-admin_mobile_nav { display: none; }
+
+/* ── Escritorio (> 768px): mantener barra lateral izquierda siempre visible ── */
+@media (min-width: 769px) {
+    [data-testid="stSidebar"],
+    [data-testid="stSidebar"][aria-expanded="false"],
+    [data-testid="stSidebar"][aria-expanded="true"] {
+        display: flex !important;
+        visibility: visible !important;
+        transform: translateX(0px) !important;
+        margin-left: 0px !important;
+        position: relative !important;
+        width: 224px !important;
+        min-width: 224px !important;
+        max-width: 224px !important;
+        z-index: 99 !important;
+    }
+    .st-key-admin_mobile_nav {
+        display: none !important;
+    }
+}
+
+/* ── Móvil (<= 768px): ocultar sidebar y mostrar botón hamburguesa ── */
 @media (max-width: 768px) {
     [data-testid="stSidebar"] { display: none !important; }
-    .st-key-admin_mobile_nav { display: block; margin-bottom: 12px; }
+    .st-key-admin_mobile_nav { display: block !important; margin-bottom: 12px; }
     .st-key-admin_mobile_nav > [data-testid="stVerticalBlock"] { gap: 8px; }
     .st-key-admin_mobile_menu_toggle button {
         width: 48px !important; min-width: 48px; padding: 0 !important;
@@ -3771,12 +3795,13 @@ def enviar_correo_cliente_a_admin(
             "mensaje": f"No se pudo enviar automáticamente ({e}). Puedes abrir Gmail directamente.",
         }
 
+
 # ══════════════════════════════════════════════════════════════════════
 #  PORTAL DEL CLIENTE
 # ══════════════════════════════════════════════════════════════════════
 def cabecera_cliente():
     u = ss["usuario"]
-    a, b, c, d = st.columns([5, 1.2, 1.2, 1.4], vertical_alignment="center")
+    a, b, c, d = st.columns([4.4, 1.3, 1.3, 1.6], vertical_alignment="center")
     with a:
         md(f'<div class="cli-head">{logo_html(48)}<span class="marca-t">Analitica Soluciones</span></div>')
     b.button("Inicio", key="cl_nav_inicio", on_click=ir, args=("cliente_inicio",), use_container_width=True,
