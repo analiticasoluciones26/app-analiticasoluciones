@@ -2244,7 +2244,9 @@ def registrar_proyecto():
     if s.get("f_inicio") and s.get("f_termino") and s["f_termino"] < s["f_inicio"]:
         err["f_termino"] = "La fecha de entrega no puede ser anterior a la fecha de inicio."
     presupuesto, e_pres = parsear_presupuesto(s.get("f_presupuesto", ""))
-    if e_pres:
+    if not (s.get("f_presupuesto") or "").strip():
+        err["f_presupuesto"] = "Ingresa el presupuesto del proyecto."
+    elif e_pres:
         err["f_presupuesto"] = e_pres
 
     s["errores"] = err
@@ -2418,7 +2420,7 @@ def pg_registrar():
         md('<div class="ayuda">La fecha de entrega debe ser igual o posterior a la fecha de inicio.</div>')
         a, _ = st.columns(2)
         with a:
-            st.text_input("Presupuesto (opcional)", key="f_presupuesto")
+            st.text_input("Presupuesto *", key="f_presupuesto", placeholder="Ej: 150000")
             mensaje_error("f_presupuesto")
 
         md('<div class="divisor"></div>')
@@ -2437,7 +2439,6 @@ def pg_registrar():
 #  ADMINISTRACIÓN · Cargar planillas (sincronización y descarga general)
 # ══════════════════════════════════════════════════════════════════════
 PLANILLA_GENERAL_SHEET = "planilla"
-ESCALA_1_5 = [1, 2, 3, 4, 5]
 
 
 def registrar_carga_log(nombre_archivo: str, tipo_plantilla: str, estado_carga: str, filas_total: int, errores: list[str]):
@@ -3701,7 +3702,7 @@ def obtener_correo_admin_destino() -> str:
             mail = limpio(r.get("correo"))
             if mail and "@" in str(mail):
                 return str(mail).strip()
-    return str(st.secrets.get("ADMIN_EMAIL", "analiticasoluciones2026@gmail.com"))
+    return str(st.secrets.get("ADMIN_EMAIL", "analiticasoluciones26@gmail.com"))
 
 
 def url_redactar_gmail(destinatario: str, asunto: str, cuerpo: str) -> str:
@@ -3877,19 +3878,47 @@ def pg_cliente_inicio():
         for r in p.to_dict("records"):
             idp = entero(r["id_proyecto"])
             et_nom, av_val, hist_et = avance_por_etapa(idp, r["estado"], pe, etapas_id)
-            with st.expander(f'{r["nombre_proyecto"]} · Etapa: {et_nom} ({av_val:.0f} %)'):
+            fechas_et: dict[int, str] = {}
+            for hr in hist_et.to_dict("records"):
+                oi = entero(hr.get("orden"))
+                if oi is not None:
+                    fechas_et[oi] = fecha_txt(hr.get("fecha_etapa"))
+
+            with st.expander(f'{r["nombre_proyecto"]} · Etapa: {et_nom} ({av_val:.0f} %)', expanded=True):
                 md(
-                    f'<div class="ctx" style="line-height:1.8">'
-                    f'<b>Etapa actual:</b> {esc(et_nom)} · <b>Porcentaje de avance:</b> {av_val:.0f} % · '
-                    f'<b>Fecha de entrega estimada:</b> {fecha_txt(r["fecha_termino_estimada"])}</div>'
+                    f'<div class="ctx" style="line-height:1.8;margin-bottom:10px">'
+                    f'<b>Etapa actual:</b> {esc(et_nom)} · <b>Avance:</b> {av_val:.0f} % · '
+                    f'<b>Entrega estimada:</b> {fecha_txt(r["fecha_termino_estimada"])}</div>'
                 )
-                if not hist_et.empty:
-                    h_view = hist_et.copy()
-                    h_view["Fecha"] = h_view["fecha_etapa"].map(fecha_txt)
-                    st.dataframe(h_view[["etapa", "Fecha"]].rename(columns={"etapa": "Etapa completada"}),
-                                 use_container_width=True, hide_index=True)
+                cols_et = st.columns(len(ETAPAS_PROYECTO), gap="small")
+                for col_e, (ord_i, nom_e) in zip(cols_et, ETAPAS_PROYECTO):
+                    hecha = ord_i in fechas_et or r["estado"] == ESTADO_TERMINADO
+                    es_act = nom_e.lower() == et_nom.lower()
+                    cls_t = "etapa-tile actual" if es_act else "etapa-tile"
+                    cls_c = "et-chk done" if hecha else "et-chk pend"
+                    marca = "✓" if hecha else str(ord_i)
+                    f_lbl = fechas_et.get(ord_i, "Completada" if hecha else "Pendiente")
+                    with col_e:
+                        md(
+                            f'<div class="{cls_t}">'
+                            f'<div class="et-top"><span class="{cls_c}">{marca}</span><span>{esc(nom_e)}</span></div>'
+                            f'<div class="et-sub">{esc(f_lbl)}</div></div>'
+                        )
+
+                et_elegida = st.selectbox(
+                    "Detalle de etapa",
+                    options=[x[1] for x in ETAPAS_PROYECTO],
+                    index=max(0, next((i for i, (_, n) in enumerate(ETAPAS_PROYECTO) if n.lower() == et_nom.lower()), 0)),
+                    key=f"cli_sel_etapa_{idp}",
+                )
+                ord_elegido = next((o for o, n in ETAPAS_PROYECTO if n == et_elegida), 1)
+                estado_et = fechas_et.get(ord_elegido)
+                if estado_et:
+                    md(f'<div class="aviso">{svg("check", 16)}<b>{esc(et_elegida)}</b>: completada el {esc(estado_et)}.</div>')
+                elif r["estado"] == ESTADO_TERMINADO:
+                    md(f'<div class="aviso">{svg("check", 16)}<b>{esc(et_elegida)}</b>: proyecto terminado.</div>')
                 else:
-                    st.caption("Sin etapas registradas aún.")
+                    md(f'<div class="aviso">{svg("info", 16)}<b>{esc(et_elegida)}</b>: etapa pendiente por registrar.</div>')
 
     correo_cli_actual = (limpio(u.get("correo_cliente")) or "").strip()
     correo_admin_dest = obtener_correo_admin_destino()
