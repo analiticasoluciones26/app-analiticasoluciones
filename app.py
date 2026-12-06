@@ -17,12 +17,12 @@ import html as _html
 import io
 import json
 import re
+import smtplib
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, time, timedelta
-from pathlib import Path
-import smtplib
 from email.message import EmailMessage
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -36,13 +36,13 @@ BASE_DIR = Path(__file__).resolve().parent
 LOGO_PATH = BASE_DIR / "assets" / "logoAS.png"
 DEFAULT_SHEET_ID = "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg"
 
-ESTADO_POR_INICIAR = "pausado"
-ESTADO_EN_CURSO = "activo"
-ESTADO_TERMINADO = "terminado"
+ESTADO_POR_INICIAR = "Por iniciar"
+ESTADO_EN_CURSO = "En curso"
+ESTADO_TERMINADO = "Terminado"
 ESTADOS_FORM = [ESTADO_POR_INICIAR, ESTADO_EN_CURSO, ESTADO_TERMINADO]
 ETIQUETA_ESTADO = {
     ESTADO_EN_CURSO: "En curso",
-    ESTADO_TERMINADO: "Terminados",
+    ESTADO_TERMINADO: "Terminado",
     ESTADO_POR_INICIAR: "Por iniciar",
 }
 
@@ -383,7 +383,6 @@ def entero(x):
 
 
 def render_logo_centrado(width: int = 112):
-    """Renderiza el logo centrado horizontalmente sin depender de PIL si el archivo no está listo."""
     try:
         if LOGO_PATH and Path(LOGO_PATH).exists():
             b64 = base64.b64encode(Path(LOGO_PATH).read_bytes()).decode("utf-8")
@@ -413,7 +412,6 @@ def limpia_rut_admin(s: str | None) -> str:
 
 
 def parsear_rut_chileno(rut_raw: str | None) -> str | None:
-    """Acepta RUT con o sin puntos/guion y con DV 0-9 o K; devuelve formato 12.345.678-9."""
     limpio_rut = re.sub(r"[^0-9kK]", "", (rut_raw or "").strip().upper())
     if len(limpio_rut) < 8 or len(limpio_rut) > 10:
         return None
@@ -424,7 +422,6 @@ def parsear_rut_chileno(rut_raw: str | None) -> str | None:
 
 
 def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
-    """Valida que venga con puntos y guion (ej: 12.345.678-9) y devuelve el RUT normalizado."""
     txt = (s or "").strip().upper()
     if not re.fullmatch(r"\d{1,3}(?:\.\d{3}){2}-[0-9K]", txt):
         return None
@@ -435,7 +432,6 @@ def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
 
 
 def limpia_rut_cmp(s: str | None) -> str:
-    """Normaliza un RUT para comparación devolviendo los números sin puntos ni guion."""
     txt = (s or "").strip().upper()
     if "-" in txt:
         cuerpo_parte, dv_parte = txt.split("-", 1)
@@ -447,9 +443,9 @@ def limpia_rut_cmp(s: str | None) -> str:
 
 def norm_estado(v) -> str:
     s = (limpio(v) or "").strip().lower()
-    if s in (ESTADO_TERMINADO, "terminado", "terminada", "finalizado", "completado", "entregado"):
+    if s in ("terminado", "terminada", "finalizado", "completado", "entregado"):
         return ESTADO_TERMINADO
-    if s in (ESTADO_EN_CURSO, "activo", "activa", "en curso", "iniciado"):
+    if s in ("activo", "activa", "en curso", "iniciado"):
         return ESTADO_EN_CURSO
     return ESTADO_POR_INICIAR
 
@@ -559,7 +555,6 @@ def obtener_sheet_id() -> str:
 
 
 def leer_pestana_sheets(pestana: str) -> pd.DataFrame:
-    """Lee una pestaña específica (ej: 'clientes' o 'proyecto') desde Google Sheets vía export CSV."""
     sheet_id = obtener_sheet_id()
     pestana_enc = urllib.parse.quote(pestana.strip())
     url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={pestana_enc}"
@@ -567,10 +562,7 @@ def leer_pestana_sheets(pestana: str) -> pd.DataFrame:
 
 
 def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
-    """
-    Intenta anexar automáticamente un registro a la pestaña de Google Sheets
-    usando un Apps Script Webhook (`GOOGLE_APPS_SCRIPT_WEBHOOK_URL`) o una Service Account (`GOOGLE_SERVICE_ACCOUNT_JSON`).
-    """
+    """Anexa un registro a la pestaña de Google Sheets vía Webhook o Service Account."""
     webhook_url = str(st.secrets.get("GOOGLE_APPS_SCRIPT_WEBHOOK_URL", "")).strip()
     sheet_id = obtener_sheet_id()
 
@@ -590,9 +582,9 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
             )
             with urllib.request.urlopen(req, timeout=12) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
-            return True, f"Agregado a la pestaña «{pestana}» en Google Sheets." + (f" ({body.strip()})" if body.strip() else "")
+            return True, f"Guardado en pestaña «{pestana}»." + (f" ({body.strip()})" if body.strip() else "")
         except Exception as e:  # noqa: BLE001
-            return False, f"No se pudo enviar a Google Sheets vía webhook ({e})."
+            return False, f"No se pudo enviar a Google Sheets ({e})."
 
     sa_raw = st.secrets.get("GOOGLE_SERVICE_ACCOUNT_JSON")
     if sa_raw:
@@ -611,14 +603,24 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
                 ws.append_row(headers)
             row_vals = [str(fila.get(h, "") if fila.get(h) is not None else "") for h in headers]
             ws.append_row(row_vals)
-            return True, f"Agregado automáticamente a la pestaña «{pestana}» en Google Sheets."
+            return True, f"Guardado en pestaña «{pestana}»."
         except Exception as e:  # noqa: BLE001
             return False, f"No se pudo escribir en Google Sheets ({e})."
 
-    return False, (
-        "Configura GOOGLE_APPS_SCRIPT_WEBHOOK_URL o GOOGLE_SERVICE_ACCOUNT_JSON en secrets.toml "
-        "para escribir automáticamente en Google Sheets."
+    return False, "Falta configurar GOOGLE_APPS_SCRIPT_WEBHOOK_URL o GOOGLE_SERVICE_ACCOUNT_JSON."
+
+
+def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]:
+    """Guarda automáticamente el registro en Google Sheets y registra el evento en carga_plantilla."""
+    ok, msg = anexar_fila_google_sheets(pestana, fila)
+    registrar_carga_log(
+        nombre_archivo=f"auto_{pestana}.gsheet",
+        tipo_plantilla=pestana,
+        estado_carga="completada" if ok else "error",
+        filas_total=1,
+        errores=[] if ok else [msg],
     )
+    return ok, msg
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -631,7 +633,6 @@ ESTADOS_SESION_OCUPAN = ("programada", "realizada")
 
 
 def hoy_agenda() -> date:
-    """Fecha de hoy en Chile (el servidor suele estar en UTC)."""
     try:
         from zoneinfo import ZoneInfo
         return datetime.now(ZoneInfo("America/Santiago")).date()
@@ -652,7 +653,6 @@ def _fecha_ag(v):
 
 
 def _min_ag(v):
-    """'09:30:00' / '09:30' / time -> minutos desde medianoche."""
     v = limpio(v)
     if v is None:
         return None
@@ -666,7 +666,6 @@ def _min_ag(v):
 
 
 def _rango_bloqueo_minutos(hora_ini, hora_fin) -> tuple[int, int]:
-    """Devuelve (min_ini, min_fin) en 0..1440. Si es 00:00 a 00:00 (o vacío), bloquea todo el día."""
     a = _min_ag(hora_ini)
     z = _min_ag(hora_fin)
     if a is None and z is None:
@@ -687,7 +686,6 @@ def _hora_sql(m: int) -> str:
 
 
 def peso_prioridad_urgencia(p: dict) -> int:
-    """Calcula un puntaje de carga horaria según prioridad (Baja/Media/Alta) y urgencia (1..5)."""
     prio_map = {"baja": 1, "media": 2, "alta": 3}
     prio_val = prio_map.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 2)
     urg_raw = entero(p.get("urgencia"))
@@ -696,23 +694,17 @@ def peso_prioridad_urgencia(p: dict) -> int:
 
 
 def sesiones_semanales_proyecto(p: dict) -> int:
-    """
-    Determina cuántas sesiones semanales corresponden al proyecto priorizando
-    mayor carga para proyectos con mayor prioridad y urgencia.
-    """
     base_freq = min(max(entero(p.get("frecuencia")) or 1, 1), SESIONES_MAX_SEMANA)
     prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
 
     bonus_prio = {"baja": 0, "media": 1, "alta": 2}.get(prio_str, 1)
     bonus_urg = 1 if urg_val >= 4 else (0 if urg_val >= 2 else -1)
-    cuota = max(1, min(SESIONES_MAX_SEMANA, base_freq + bonus_prio + bonus_urg))
-    return cuota
+    return max(1, min(SESIONES_MAX_SEMANA, base_freq + bonus_prio + bonus_urg))
 
 
 def _leer(tabla: str, col: str | None = None, vals=None, col_fecha: str | None = None,
           desde: date | None = None, hasta: date | None = None, orden: str | None = None) -> list[dict]:
-    """Lee una tabla completa, sin caché, paginando de a 1000 filas."""
     filas, i = [], 0
     while True:
         q = sb().table(tabla).select("*")
@@ -733,7 +725,6 @@ def _leer(tabla: str, col: str | None = None, vals=None, col_fecha: str | None =
 
 
 def tramos_trabajo(dia: date, horarios: list[dict]) -> list[tuple[int, int]]:
-    """Tramos (minuto inicio, minuto fin) en que se trabaja ese día, según horario_trabajo."""
     out = []
     for h in horarios:
         if h.get("activo") is False:
@@ -750,7 +741,6 @@ def tramos_trabajo(dia: date, horarios: list[dict]) -> list[tuple[int, int]]:
 
 
 def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesiones) -> dict:
-    """Mapa fecha -> [(min_ini, min_fin)] con todo lo que ya está ocupado entre «desde» y «hasta»."""
     ocu: dict[date, list[tuple[int, int]]] = {}
 
     def marcar(d, a, z):
@@ -796,7 +786,6 @@ def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesion
 
 
 def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
-    """Primer hueco de «dur» minutos dentro del horario de trabajo y sin choques; None si no hay."""
     for a, z in tramos_trabajo(dia, horarios):
         m = a
         while m + dur <= z:
@@ -807,7 +796,6 @@ def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
 
 
 def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: int = DURACION_SESION_MIN):
-    """Reparte las sesiones de un proyecto semana a semana según su prioridad y urgencia."""
     inicio = max(_fecha_ag(p.get("fecha_inicio")) or hoy, hoy)
     fin = _fecha_ag(p.get("fecha_termino_estimada"))
     if fin is None or fin < inicio:
@@ -844,7 +832,6 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
 
 
 def limpiar_sesiones_proyecto_finalizado(id_proyecto: int):
-    """Elimina sesiones pendientes/futuras de un proyecto terminado sin modificar su fecha de entrega."""
     hoy = hoy_agenda()
     sb().table("sesion_programada").delete().eq("id_proyecto", int(id_proyecto)) \
         .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
@@ -852,7 +839,6 @@ def limpiar_sesiones_proyecto_finalizado(id_proyecto: int):
 
 
 def agendar_proyectos(ids: list[int]):
-    """Reparte horas de trabajo en el horario laboral dando más carga a mayor prioridad y urgencia."""
     try:
         hoy = hoy_agenda()
         ids = [int(i) for i in ids if entero(i) is not None]
@@ -869,7 +855,7 @@ def agendar_proyectos(ids: list[int]):
             (agendables if _fecha_ag(p.get("fecha_termino_estimada")) else sin_fecha).append(p)
         if not agendables:
             if sin_fecha:
-                return ("aviso", "No se repartieron horas de trabajo: falta la fecha de término estimada del proyecto.")
+                return ("aviso", "No se repartieron horas de trabajo: falta la fecha de entrega del proyecto.")
             return None
 
         horarios = _leer("horario_trabajo")
@@ -901,13 +887,13 @@ def agendar_proyectos(ids: list[int]):
         invalidar()
 
         if esperadas == 0:
-            return ("aviso", "No se repartieron horas: la fecha de término ya pasó.")
+            return ("aviso", "No se repartieron horas: la fecha de entrega ya pasó.")
         faltan = esperadas - len(filas)
-        txt = (f"Se repartieron {len(filas)} sesiones de {DURACION_SESION_MIN / 60:g} h según prioridad y urgencia.")
+        txt = f"Se repartieron {len(filas)} sesiones de {DURACION_SESION_MIN / 60:g} h según prioridad y urgencia."
         if faltan > 0:
             txt += f" {faltan} sesiones no encontraron un horario libre; revisa tu horario de trabajo."
         if sin_fecha:
-            txt += f" {len(sin_fecha)} proyecto(s) sin fecha de término no se agendaron."
+            txt += f" {len(sin_fecha)} proyecto(s) sin fecha de entrega no se agendaron."
         return ("ok" if faltan == 0 and not sin_fecha else "aviso", txt)
     except Exception as e:  # noqa: BLE001
         return ("aviso", f"No se pudieron repartir las horas en el calendario: {e}")
@@ -919,10 +905,6 @@ def reagendar_por_bloqueo(
     hora_ini: time | None = None,
     hora_fin: time | None = None,
 ) -> str:
-    """
-    Elimina las sesiones programadas que chocan con cualquier bloqueo vigente
-    y las reagenda automáticamente en el primer bloque de trabajo libre disponible.
-    """
     hoy = hoy_agenda()
     todos_bloqueos = _leer("bloqueo_horario")
     rangos_bloqueo_por_dia: dict[date, list[tuple[int, int]]] = {}
@@ -1043,7 +1025,6 @@ def reagendar_por_bloqueo(
 
 
 def marcar_sesion_realizada(id_sesion: int, realizada: bool):
-    """Marca o desmarca una sesión de trabajo como realizada en Supabase."""
     try:
         nuevo_estado = "realizada" if realizada else "programada"
         sb().table("sesion_programada").update({"estado_sesion": nuevo_estado}).eq("id_sesion", int(id_sesion)).execute()
@@ -1053,7 +1034,6 @@ def marcar_sesion_realizada(id_sesion: int, realizada: bool):
 
 
 def sesiones_mes(anio: int, mes: int) -> list[dict]:
-    """Sesiones de trabajo de un mes (con caché, que invalidar() limpia)."""
     clave = ("sesion_programada_mes", anio, mes)
     cache = ss.setdefault("_cache", {})
     if clave not in cache:
@@ -1106,12 +1086,6 @@ def presupuesto_reconocido_proyecto(
     etapas_id: dict,
     idp: int | None,
 ) -> tuple[float, float]:
-    """
-    Devuelve (monto_reconocido, proporcion_0_a_1) según etapas completadas:
-    - Desde etapa 5 ('Prueba 15 días'): 50 % del presupuesto.
-    - Desde etapa 7 ('Despliegue') o estado terminado: 100 % del presupuesto.
-    - Antes de etapa 5: 0 %.
-    """
     base = max(0.0, float(presupuesto_val or 0.0))
     if base <= 0:
         return 0.0, 0.0
@@ -1136,7 +1110,6 @@ def presupuesto_reconocido_proyecto(
 
 
 def sincronizar_estado_por_etapas(idp: int, orden_max: int):
-    """Mantiene coherente estado_proyecto con las etapas completadas y limpia sesiones al finalizar."""
     try:
         if orden_max >= len(ETAPAS_PROYECTO):
             sb().table("proyecto").update({
@@ -1688,7 +1661,6 @@ div[data-baseweb="select"] div { font-size: 13px; }
     .cli-head .marca-t { font-size: 17px; }
 }
 
-/* ── Escritorio (> 768px): mantener barra lateral izquierda siempre visible ── */
 @media (min-width: 769px) {
     [data-testid="stSidebar"],
     [data-testid="stSidebar"][aria-expanded="false"],
@@ -1708,7 +1680,6 @@ div[data-baseweb="select"] div { font-size: 13px; }
     }
 }
 
-/* ── Móvil (<= 768px): ocultar sidebar y mostrar botón hamburguesa ── */
 @media (max-width: 768px) {
     [data-testid="stSidebar"] { display: none !important; }
     .st-key-admin_mobile_nav { display: block !important; margin-bottom: 12px; }
@@ -1749,8 +1720,9 @@ def css_errores(errores: dict) -> str:
 #  COMPONENTES REUTILIZABLES
 # ══════════════════════════════════════════════════════════════════════
 def badge_estado(estado: str) -> str:
-    etiqueta = ETIQUETA_ESTADO.get(estado, estado)
-    clase = {ESTADO_EN_CURSO: "b-curso", ESTADO_TERMINADO: "b-term"}.get(estado, "b-ini")
+    estado_n = norm_estado(estado)
+    etiqueta = ETIQUETA_ESTADO.get(estado_n, estado_n)
+    clase = {ESTADO_EN_CURSO: "b-curso", ESTADO_TERMINADO: "b-term"}.get(estado_n, "b-ini")
     return f'<span class="badge {clase}">● {esc(etiqueta)}</span>'
 
 
@@ -1920,7 +1892,6 @@ def login_admin(identificador: str, clave: str) -> bool:
 
 
 def login_cliente(rut_txt: str) -> bool:
-    """Inicia sesión de cliente exigiendo RUT con puntos y guion (ej: 12.345.678-9)."""
     rut_fmt = formato_rut_con_puntos_y_guion(rut_txt)
     if not rut_fmt:
         return False
@@ -2167,7 +2138,7 @@ def pg_dashboard():
         '<div class="kpis">'
         + kpi("Total de proyectos", str(len(p)), f"Avance promedio: {avance_prom:.0f} %", True)
         + kpi("En curso", str(n[ESTADO_EN_CURSO]), "Proyectos con trabajo activo")
-        + kpi("Terminados", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
+        + kpi("Terminado", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
         + kpi("Por iniciar", str(n[ESTADO_POR_INICIAR]), "Esperan su fecha de inicio")
         + "</div>"
     )
@@ -2263,7 +2234,7 @@ def registrar_proyecto():
         err["f_nombre"] = "Ingresa el nombre del proyecto."
     if not (s.get("f_objetivo") or "").strip():
         err["f_objetivo"] = "Describe el objetivo del proyecto."
-    for k in ("f_tipo", "f_prioridad", "f_estado"):
+    for k in ("f_tipo", "f_prioridad", "f_frecuencia", "f_urgencia", "f_estado"):
         if s.get(k) is None:
             err[k] = "Selecciona una opción."
     if es_tipo(tipo, "continuidad") and s.get("f_origen") is None:
@@ -2271,7 +2242,7 @@ def registrar_proyecto():
     if s.get("f_inicio") is None:
         err["f_inicio"] = "Selecciona la fecha de inicio."
     if s.get("f_inicio") and s.get("f_termino") and s["f_termino"] < s["f_inicio"]:
-        err["f_termino"] = "La fecha de término no puede ser anterior a la fecha de inicio."
+        err["f_termino"] = "La fecha de entrega no puede ser anterior a la fecha de inicio."
     presupuesto, e_pres = parsear_presupuesto(s.get("f_presupuesto", ""))
     if e_pres:
         err["f_presupuesto"] = e_pres
@@ -2286,7 +2257,7 @@ def registrar_proyecto():
 
     etapa_sel = s.get("f_etapa_ini") or "Entrevista"
     orden_sel = next((ord_i for ord_i, nom in ETAPAS_PROYECTO if nom == etapa_sel), 1)
-    estado_final = s["f_estado"]
+    estado_final = norm_estado(s["f_estado"])
     if orden_sel >= len(ETAPAS_PROYECTO):
         estado_final = ESTADO_TERMINADO
     elif orden_sel >= 2 and estado_final == ESTADO_POR_INICIAR:
@@ -2299,10 +2270,10 @@ def registrar_proyecto():
         "objetivo": s["f_objetivo"].strip(),
         "tipo_proyecto": tipo,
         "prioridad_proyecto": s["f_prioridad"],
-        "frecuencia": s.get("f_frecuencia"),
-        "impacto": s.get("f_impacto"),
-        "urgencia": s.get("f_urgencia"),
-        "factibilidad": s.get("f_factibilidad"),
+        "frecuencia": entero(s.get("f_frecuencia")),
+        "impacto": entero(s.get("f_impacto")),
+        "urgencia": entero(s.get("f_urgencia")),
+        "factibilidad": entero(s.get("f_factibilidad")),
         "puntaje_prioridad": puntaje,
         "estado_proyecto": estado_final,
         "fecha_inicio": s["f_inicio"].isoformat(),
@@ -2333,14 +2304,14 @@ def registrar_proyecto():
         if nuevo_id_proy is not None:
             if estado_final == ESTADO_TERMINADO:
                 limpiar_sesiones_proyecto_finalizado(nuevo_id_proy)
-                agenda = ("ok", "Proyecto registrado como terminado; se conservó su fecha de entrega sin sesiones sobrantes.")
+                agenda = ("ok", "Proyecto registrado como Terminado; se conservó su fecha de entrega sin sesiones sobrantes.")
             else:
                 agenda = agendar_proyectos([nuevo_id_proy])
         else:
             agenda = None
 
         fila_sheet = {**payload, "id_proyecto": nuevo_id_proy or ""}
-        ok_sheet, msg_sheet = anexar_fila_google_sheets("proyecto", fila_sheet)
+        ok_sheet, msg_sheet = guardar_en_planilla_automatico("proyecto", fila_sheet)
 
         invalidar()
         limpiar_registro()
@@ -2404,7 +2375,7 @@ def pg_registrar():
         with b:
             selectbox_op("Prioridad del proyecto :gray[*]", "f_prioridad", PRIORIDADES, "Selecciona una opción")
         with c3:
-            selectbox_op("Frecuencia base (opcional)", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+            selectbox_op("Frecuencia :gray[*]", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
 
         a, b, c3, d = st.columns([288, 248, 248, 248])
         with a:
@@ -2414,7 +2385,7 @@ def pg_registrar():
         with b:
             selectbox_op("Impacto (opcional)", "f_impacto", ESCALA_1_5, "Selecciona un valor del 1 al 5")
         with c3:
-            selectbox_op("Urgencia (opcional)", "f_urgencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+            selectbox_op("Urgencia :gray[*]", "f_urgencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
         with d:
             selectbox_op("Factibilidad (opcional)", "f_factibilidad", ESCALA_1_5, "Selecciona un valor del 1 al 5")
 
@@ -2442,7 +2413,7 @@ def pg_registrar():
             st.date_input("Fecha de inicio :gray[*]", key="f_inicio", value=date.today(), format="DD/MM/YYYY")
             mensaje_error("f_inicio")
         with b:
-            st.date_input("Fecha de entrega / término estimada (opcional)", key="f_termino", value=None, format="DD/MM/YYYY")
+            st.date_input("Fecha de entrega", key="f_termino", value=None, format="DD/MM/YYYY")
             mensaje_error("f_termino")
         md('<div class="ayuda">La fecha de entrega debe ser igual o posterior a la fecha de inicio.</div>')
         a, _ = st.columns(2)
@@ -2463,248 +2434,10 @@ def pg_registrar():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Cargar planillas (y sincronización con Google Sheets)
+#  ADMINISTRACIÓN · Cargar planillas (sincronización y descarga general)
 # ══════════════════════════════════════════════════════════════════════
-PLANILLAS = {
-    "Clientes": {
-        "tabla": "cliente",
-        "pestana_sheet": "clientes",
-        "obligatorias": ["rut", "nombre_cliente", "correo_cliente"],
-        "opcionales": ["nombre_empresa", "telefono_cliente", "region_cliente", "comuna_cliente"],
-        "fechas": [], "enteros": [], "numericos": [],
-    },
-    "Proyectos": {
-        "tabla": "proyecto",
-        "pestana_sheet": "proyecto",
-        "obligatorias": ["nombre_proyecto", "objetivo", "tipo_proyecto", "prioridad_proyecto", "estado_proyecto", "fecha_inicio"],
-        "opcionales": ["id_cliente", "id_proyecto_origen", "frecuencia", "impacto",
-                       "urgencia", "factibilidad", "fecha_termino_estimada", "presupuesto"],
-        "fechas": ["fecha_inicio", "fecha_termino_estimada"],
-        "enteros": ["id_cliente", "id_proyecto_origen", "frecuencia", "impacto", "urgencia", "factibilidad"],
-        "numericos": ["presupuesto"],
-    },
-}
-
-
-def sincronizar_pestana_sheets(destino: str):
-    """Sincroniza la pestaña correspondiente ('clientes' o 'proyecto') del libro de Google Sheets hacia Supabase."""
-    cfg = PLANILLAS[destino]
-    pestana = cfg["pestana_sheet"]
-    try:
-        df = leer_pestana_sheets(pestana)
-        if df.empty:
-            st.warning(f"La pestaña «{pestana}» de Google Sheets no tiene filas de datos.")
-            return
-
-        df.columns = [str(c).strip().lower() for c in df.columns]
-        procesados = 0
-        errores: list[str] = []
-
-        if destino == "Clientes":
-            requeridas = {"rut", "nombre_cliente", "correo_cliente"}
-            if not requeridas.issubset(set(df.columns)):
-                st.error(f"Faltan columnas obligatorias en la pestaña «{pestana}»: {', '.join(sorted(requeridas - set(df.columns)))}")
-                return
-
-            for idx, fila in df.iterrows():
-                rut_raw = str(fila.get("rut", "")).strip()
-                nombre = str(fila.get("nombre_cliente", "")).strip()
-                correo = str(fila.get("correo_cliente", "")).strip()
-                empresa = str(fila.get("nombre_empresa", "")).strip() or None
-                tel = str(fila.get("telefono_cliente", "")).strip() or None
-                region = str(fila.get("region_cliente", "")).strip() or None
-                comuna = str(fila.get("comuna_cliente", "")).strip() or None
-
-                if not rut_raw and not nombre and not correo:
-                    continue
-
-                rut_formateado = parsear_rut_chileno(rut_raw)
-                if not rut_formateado:
-                    errores.append(f"Fila {idx + 2}: RUT inválido ({rut_raw or 'vacío'}).")
-                    continue
-                if not nombre:
-                    errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
-                    continue
-                if not valida_correo(correo):
-                    errores.append(f"Fila {idx + 2}: correo inválido ({correo}).")
-                    continue
-                if tel and not valida_telefono(tel):
-                    errores.append(f"Fila {idx + 2}: teléfono inválido ({tel}).")
-                    continue
-                if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
-                    comuna = None
-
-                payload = {
-                    "rut": rut_formateado,
-                    "nombre_cliente": nombre,
-                    "nombre_empresa": empresa,
-                    "correo_cliente": correo,
-                    "telefono_cliente": tel,
-                    "region_cliente": region,
-                    "comuna_cliente": comuna,
-                }
-                sb().table("cliente").upsert(payload, on_conflict="rut").execute()
-                procesados += 1
-
-        elif destino == "Proyectos":
-            requeridas = {"nombre_proyecto", "objetivo", "tipo_proyecto", "prioridad_proyecto", "estado_proyecto", "fecha_inicio"}
-            if not requeridas.issubset(set(df.columns)):
-                st.error(f"Faltan columnas obligatorias en la pestaña «{pestana}»: {', '.join(sorted(requeridas - set(df.columns)))}")
-                return
-
-            ids_agendar: list[int] = []
-            for idx, fila in df.iterrows():
-                nom = str(fila.get("nombre_proyecto", "")).strip()
-                obj = str(fila.get("objetivo", "")).strip()
-                tipo = str(fila.get("tipo_proyecto", "")).strip() or TIPOS_PROYECTO[0]
-                prio = str(fila.get("prioridad_proyecto", "")).strip() or "Media"
-                est = norm_estado(fila.get("estado_proyecto", ""))
-                fini_raw = str(fila.get("fecha_inicio", "")).strip()
-
-                if not nom and not obj and not fini_raw:
-                    continue
-
-                fini_dt = pd.to_datetime(fini_raw, errors="coerce")
-                if not nom or not obj or pd.isna(fini_dt):
-                    errores.append(f"Fila {idx + 2}: revisa nombre_proyecto, objetivo o fecha_inicio.")
-                    continue
-
-                fterm_raw = str(fila.get("fecha_termino_estimada", "")).strip()
-                fterm_dt = pd.to_datetime(fterm_raw, errors="coerce") if fterm_raw else pd.NaT
-                pres_raw = str(fila.get("presupuesto", "")).strip()
-                pres_val, _ = parsear_presupuesto(pres_raw) if pres_raw else (None, None)
-
-                payload = {
-                    "id_cliente": entero(fila.get("id_cliente")),
-                    "id_proyecto_origen": entero(fila.get("id_proyecto_origen")),
-                    "nombre_proyecto": nom,
-                    "objetivo": obj,
-                    "tipo_proyecto": tipo,
-                    "prioridad_proyecto": prio,
-                    "frecuencia": entero(fila.get("frecuencia")),
-                    "impacto": entero(fila.get("impacto")),
-                    "urgencia": entero(fila.get("urgencia")),
-                    "factibilidad": entero(fila.get("factibilidad")),
-                    "estado_proyecto": est,
-                    "fecha_inicio": fini_dt.date().isoformat(),
-                    "fecha_termino_estimada": fterm_dt.date().isoformat() if not pd.isna(fterm_dt) else None,
-                    "presupuesto": pres_val,
-                }
-                idp_sheet = entero(fila.get("id_proyecto"))
-                if idp_sheet is not None:
-                    res_up = sb().table("proyecto").upsert({**payload, "id_proyecto": idp_sheet}, on_conflict="id_proyecto").execute()
-                else:
-                    res_up = sb().table("proyecto").insert(payload).execute()
-                idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_sheet
-                if idp_saved is not None:
-                    ids_agendar.append(idp_saved)
-                procesados += 1
-
-            if ids_agendar:
-                agendar_proyectos(ids_agendar)
-
-        if procesados > 0:
-            invalidar()
-            st.success(f"Se sincronizaron {procesados} registro(s) desde la pestaña «{pestana}» de Google Sheets.")
-        if errores:
-            st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
-    except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo sincronizar desde la pestaña «{pestana}»: {e}")
-
-
-def plantilla_excel(destino: str) -> bytes:
-    cfg = PLANILLAS[destino]
-    buf = io.BytesIO()
-    pd.DataFrame(columns=cfg["obligatorias"] + cfg["opcionales"]).to_excel(buf, index=False, sheet_name=cfg["pestana_sheet"])
-    return buf.getvalue()
-
-
-def leer_planilla(archivo) -> pd.DataFrame:
-    archivo.seek(0)
-    if archivo.name.lower().endswith(".csv"):
-        return pd.read_csv(archivo, dtype=object)
-    return pd.read_excel(archivo, dtype=object)
-
-
-def validar_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[str]:
-    errores: list[str] = []
-    faltan = [c for c in cfg["obligatorias"] if c not in df.columns]
-    if faltan:
-        return [f"Faltan columnas obligatorias: {', '.join(faltan)}."]
-    if df.empty:
-        return ["La planilla no tiene filas con datos."]
-
-    ruts_vistos: set[str] = set()
-    ruts_db = {limpia_rut_cmp(x) for x in consulta("cliente")["rut"] if limpio(x)} if tabla == "cliente" else set()
-
-    for i, fila in df.iterrows():
-        n = i + 2
-        for c in cfg["obligatorias"]:
-            if limpio(fila.get(c)) in (None, ""):
-                errores.append(f"Fila {n}: la columna «{c}» está vacía.")
-        if tabla == "cliente":
-            rut_val = limpio(fila.get("rut"))
-            if rut_val:
-                rut_formateado = parsear_rut_chileno(str(rut_val))
-                if not rut_formateado:
-                    errores.append(f"Fila {n}: el RUT «{rut_val}» no es válido.")
-                else:
-                    rut_cmp = limpia_rut_cmp(rut_formateado)
-                    if rut_cmp in ruts_vistos:
-                        errores.append(f"Fila {n}: el RUT «{rut_val}» está duplicado en la planilla.")
-                    if rut_cmp in ruts_db:
-                        errores.append(f"Fila {n}: el RUT «{rut_val}» ya existe en la base de datos.")
-                    ruts_vistos.add(rut_cmp)
-            mail_val = limpio(fila.get("correo_cliente"))
-            if mail_val and not valida_correo(str(mail_val)):
-                errores.append(f"Fila {n}: el correo «{mail_val}» no es válido.")
-        for c in cfg["fechas"]:
-            v = limpio(fila.get(c))
-            if v not in (None, "") and pd.isna(pd.to_datetime(v, errors="coerce")):
-                errores.append(f"Fila {n}: «{c}» no es una fecha válida.")
-        for c in cfg["enteros"]:
-            v = limpio(fila.get(c))
-            if v not in (None, ""):
-                try:
-                    int(float(v))
-                except (TypeError, ValueError):
-                    errores.append(f"Fila {n}: «{c}» debe ser un número entero.")
-        for c in cfg["numericos"]:
-            v = limpio(fila.get(c))
-            if v not in (None, ""):
-                try:
-                    if float(v) <= 0:
-                        errores.append(f"Fila {n}: «{c}» debe ser mayor que cero.")
-                except (TypeError, ValueError):
-                    errores.append(f"Fila {n}: «{c}» debe ser un número.")
-    return errores
-
-
-def registros_planilla(df: pd.DataFrame, cfg: dict, tabla: str) -> list[dict]:
-    cols = cfg["obligatorias"] + cfg["opcionales"]
-    out = []
-    for fila in df.to_dict("records"):
-        r = {}
-        for c in cols:
-            v = limpio(fila.get(c))
-            if v in (None, ""):
-                r[c] = None
-            elif c in cfg["fechas"]:
-                r[c] = pd.to_datetime(v).date().isoformat()
-            elif c in cfg["enteros"]:
-                r[c] = int(float(v))
-            elif c in cfg["numericos"]:
-                r[c] = float(v)
-            else:
-                r[c] = str(v).strip()
-        if tabla == "proyecto" and r.get("estado_proyecto") is not None:
-            r["estado_proyecto"] = norm_estado(r["estado_proyecto"])
-        if tabla == "cliente":
-            r.pop("id_cliente", None)
-            if r.get("rut"):
-                r["rut"] = parsear_rut_chileno(r["rut"])
-        out.append(r)
-    return out
+PLANILLA_GENERAL_SHEET = "planilla"
+ESCALA_1_5 = [1, 2, 3, 4, 5]
 
 
 def registrar_carga_log(nombre_archivo: str, tipo_plantilla: str, estado_carga: str, filas_total: int, errores: list[str]):
@@ -2721,82 +2454,308 @@ def registrar_carga_log(nombre_archivo: str, tipo_plantilla: str, estado_carga: 
         pass
 
 
-def pg_planillas():
-    estado = ss.get("planilla_estado")
-    if estado and estado[0] == "error":
-        banner("Cargar planillas", "No se pudo cargar la planilla. Corrige los errores indicados y vuelve a intentarlo.", "error")
-    elif estado and estado[0] == "ok":
-        extra_ag = f" {estado[3]}" if len(estado) > 3 and estado[3] else ""
-        banner("Cargar planillas", f"Planilla cargada: se importaron {estado[1]} filas en {estado[2]}.{extra_ag}", "ok")
-    else:
-        banner("Cargar planillas", "Sincroniza desde las pestañas de Google Sheets (clientes / proyecto) o sube un archivo Excel/CSV.")
+def construir_dataframe_planilla_completa() -> pd.DataFrame:
+    """Construye una tabla consolidada con todos los registros de clientes, proyectos, tutorías y bloqueos."""
+    filas: list[dict] = []
 
-    with st.container(key="panel_planillas"):
-        panel_cab("Planilla y Google Sheets", "Selecciona el módulo para sincronizar desde Google Sheets o subir un archivo.")
-        destino = st.radio("Módulo de planilla", list(PLANILLAS), horizontal=True, key="pl_destino")
-        cfg = PLANILLAS[destino]
-        md(
-            f'<div class="aviso">{svg("info", 18)}<span><b>Pestaña Google Sheets:</b> «{esc(cfg["pestana_sheet"])}» · '
-            f'<b>Obligatorias:</b> {esc(", ".join(cfg["obligatorias"]))}. '
-            f'<b>Opcionales:</b> {esc(", ".join(cfg["opcionales"]))}.</span></div>'
-        )
-        d1, d2 = st.columns([1.6, 1.4])
-        with d1:
-            if st.button(f"Sincronizar «{cfg['pestana_sheet']}» desde Google Sheets", type="primary",
-                         icon=":material/sync:", key="btn_sync_sheets_planilla", use_container_width=True):
-                sincronizar_pestana_sheets(destino)
-        with d2:
-            st.download_button("Descargar plantilla vacía", plantilla_excel(destino),
-                               file_name=f"plantilla_{cfg['pestana_sheet']}.xlsx",
-                               icon=":material/download:", key="dl_plantilla", use_container_width=True)
+    for r in consulta("cliente").to_dict("records"):
+        filas.append({
+            "tipo_registro": "cliente",
+            "id_registro": entero(r.get("id_cliente")),
+            "rut": limpio(r.get("rut")) or "",
+            "nombre": limpio(r.get("nombre_cliente")) or "",
+            "empresa": limpio(r.get("nombre_empresa")) or "",
+            "correo": limpio(r.get("correo_cliente")) or "",
+            "telefono": limpio(r.get("telefono_cliente")) or "",
+            "region": limpio(r.get("region_cliente")) or "",
+            "comuna": limpio(r.get("comuna_cliente")) or "",
+            "objetivo": "",
+            "tipo_proyecto": "",
+            "prioridad": "",
+            "frecuencia": "",
+            "urgencia": "",
+            "estado": "",
+            "fecha_inicio": "",
+            "fecha_fin": "",
+            "hora_inicio": "",
+            "hora_fin": "",
+            "presupuesto": "",
+        })
 
-        archivo = st.file_uploader("O selecciona o arrastra tu planilla local", type=["xlsx", "csv"], key="pl_archivo")
+    for r in consulta("proyecto").to_dict("records"):
+        filas.append({
+            "tipo_registro": "proyecto",
+            "id_registro": entero(r.get("id_proyecto")),
+            "rut": "",
+            "nombre": limpio(r.get("nombre_proyecto")) or "",
+            "empresa": "",
+            "correo": "",
+            "telefono": "",
+            "region": "",
+            "comuna": "",
+            "objetivo": limpio(r.get("objetivo")) or "",
+            "tipo_proyecto": limpio(r.get("tipo_proyecto")) or "",
+            "prioridad": limpio(r.get("prioridad_proyecto")) or "",
+            "frecuencia": entero(r.get("frecuencia")) or "",
+            "urgencia": entero(r.get("urgencia")) or "",
+            "estado": norm_estado(r.get("estado_proyecto")),
+            "fecha_inicio": fecha_txt(r.get("fecha_inicio")),
+            "fecha_fin": fecha_txt(r.get("fecha_termino_estimada")),
+            "hora_inicio": "",
+            "hora_fin": "",
+            "presupuesto": limpio(r.get("presupuesto")) or "",
+        })
 
-        df = None
-        if archivo is not None:
-            try:
-                df = leer_planilla(archivo)
-                st.caption(f"{len(df)} filas detectadas en «{archivo.name}».")
-                st.dataframe(df.head(10), use_container_width=True, hide_index=True)
-            except Exception as e:  # noqa: BLE001
-                st.error(f"No se pudo leer el archivo: {e}")
-                df = None
-
-        if estado and estado[0] == "error":
-            lista = "".join(f"<li>{esc(e)}</li>" for e in estado[1][:25])
-            extra = f'<li>…y {len(estado[1]) - 25} errores más.</li>' if len(estado[1]) > 25 else ""
-            md(f'<div class="err-login" style="align-items:flex-start">{svg("alert", 18)}<ul style="margin:0;padding-left:18px">{lista}{extra}</ul></div>')
-
-        md('<div class="divisor"></div>')
-        h, b = st.columns([6, 2], vertical_alignment="center")
-        with h:
-            md('<div class="form-hint">Revisa la información antes de importar la planilla.</div>')
-        with b:
-            importar = st.button("Importar planilla", type="primary", icon=":material/upload:",
-                                 use_container_width=True, disabled=df is None, key="btn_importar")
-
-    if importar and df is not None:
-        errores = validar_planilla(df, cfg, cfg["tabla"])
-        if errores:
-            registrar_carga_log(archivo.name, destino, "error", len(df), errores)
-            ss["planilla_estado"] = ("error", errores)
+    tut = consulta("tutoria")
+    th = consulta("tutoria_horario")
+    for r in tut.to_dict("records"):
+        idt = entero(r.get("id_tutoria"))
+        sub_h = th[th["id_tutoria"].map(entero) == idt] if not th.empty else pd.DataFrame()
+        if sub_h.empty:
+            filas.append({
+                "tipo_registro": "tutoria",
+                "id_registro": idt,
+                "rut": "",
+                "nombre": limpio(r.get("nombre")) or "",
+                "empresa": "",
+                "correo": "",
+                "telefono": "",
+                "region": "",
+                "comuna": "",
+                "objetivo": "",
+                "tipo_proyecto": "",
+                "prioridad": "",
+                "frecuencia": "",
+                "urgencia": "",
+                "estado": "Activa",
+                "fecha_inicio": fecha_txt(r.get("fecha_inicio")),
+                "fecha_fin": fecha_txt(r.get("fecha_fin")),
+                "hora_inicio": "",
+                "hora_fin": "",
+                "presupuesto": "",
+            })
         else:
-            regs = registros_planilla(df, cfg, cfg["tabla"])
-            try:
-                ids_nuevos = []
-                for i in range(0, len(regs), 100):
-                    res_ins = sb().table(cfg["tabla"]).insert(regs[i:i + 100]).execute()
-                    if cfg["tabla"] == "proyecto":
-                        ids_nuevos += [entero(r.get("id_proyecto")) for r in (res_ins.data or [])]
-                registrar_carga_log(archivo.name, destino, "completada", len(regs), [])
-                agenda = agendar_proyectos(ids_nuevos) if ids_nuevos else None
-                invalidar()
-                ss["planilla_estado"] = ("ok", len(regs), destino, agenda[1] if agenda else "")
-            except Exception as e:  # noqa: BLE001
-                msg_err = [f"Error al guardar en Supabase: {e}"]
-                registrar_carga_log(archivo.name, destino, "error", len(regs), msg_err)
-                ss["planilla_estado"] = ("error", msg_err)
-        st.rerun()
+            for h in sub_h.to_dict("records"):
+                ds = entero(h.get("dia_semana"))
+                dia_lbl = NUM_A_DIA.get(ds, "") if ds is not None else ""
+                filas.append({
+                    "tipo_registro": "tutoria",
+                    "id_registro": idt,
+                    "rut": "",
+                    "nombre": f"{limpio(r.get('nombre')) or 'Tutoría'} ({dia_lbl})".strip(),
+                    "empresa": "",
+                    "correo": "",
+                    "telefono": "",
+                    "region": "",
+                    "comuna": "",
+                    "objetivo": "",
+                    "tipo_proyecto": "",
+                    "prioridad": "",
+                    "frecuencia": "",
+                    "urgencia": "",
+                    "estado": "Activa",
+                    "fecha_inicio": fecha_txt(r.get("fecha_inicio")),
+                    "fecha_fin": fecha_txt(r.get("fecha_fin")),
+                    "hora_inicio": hora_txt(h.get("hora_inicio")),
+                    "hora_fin": hora_txt(h.get("hora_fin")),
+                    "presupuesto": "",
+                })
+
+    for r in consulta("bloqueo_horario").to_dict("records"):
+        filas.append({
+            "tipo_registro": "bloqueo_horario",
+            "id_registro": entero(r.get("id_bloqueo")),
+            "rut": "",
+            "nombre": limpio(r.get("motivo")) or (limpio(r.get("tipo")) or "Bloqueo"),
+            "empresa": "",
+            "correo": "",
+            "telefono": "",
+            "region": "",
+            "comuna": "",
+            "objetivo": "",
+            "tipo_proyecto": limpio(r.get("tipo")) or "",
+            "prioridad": "",
+            "frecuencia": "",
+            "urgencia": "",
+            "estado": "Bloqueado",
+            "fecha_inicio": fecha_txt(r.get("fecha_inicio")),
+            "fecha_fin": fecha_txt(r.get("fecha_fin")),
+            "hora_inicio": hora_txt(r.get("hora_inicio")),
+            "hora_fin": hora_txt(r.get("hora_fin")),
+            "presupuesto": "",
+        })
+
+    if not filas:
+        return pd.DataFrame(columns=["tipo_registro", "id_registro", "nombre", "estado", "fecha_inicio", "fecha_fin"])
+    return pd.DataFrame(filas)
+
+
+def planilla_completa_excel() -> bytes:
+    df_todo = construir_dataframe_planilla_completa()
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df_todo.to_excel(w, index=False, sheet_name="Planilla_General")
+        consulta("cliente").to_excel(w, index=False, sheet_name="Clientes")
+        consulta("proyecto").to_excel(w, index=False, sheet_name="Proyectos")
+        consulta("tutoria").to_excel(w, index=False, sheet_name="Tutorias")
+        consulta("bloqueo_horario").to_excel(w, index=False, sheet_name="Bloqueos")
+    return buf.getvalue()
+
+
+def sincronizar_planilla_general_sheets():
+    """Sincroniza desde Google Sheets (pestaña general o pestañas existentes) hacia Supabase."""
+    procesados = 0
+    errores: list[str] = []
+
+    for pestana in (PLANILLA_GENERAL_SHEET, "clientes", "proyecto"):
+        try:
+            df = leer_pestana_sheets(pestana)
+        except Exception:  # noqa: BLE001
+            continue
+        if df.empty:
+            continue
+
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        ids_agendar: list[int] = []
+
+        for idx, fila in df.iterrows():
+            tipo_reg = str(fila.get("tipo_registro", "")).strip().lower()
+            es_cli = tipo_reg == "cliente" or (not tipo_reg and "rut" in df.columns and str(fila.get("rut", "")).strip() != "")
+            es_proy = tipo_reg == "proyecto" or (not tipo_reg and "nombre_proyecto" in df.columns and str(fila.get("nombre_proyecto", "")).strip() != "")
+
+            if es_cli:
+                rut_raw = str(fila.get("rut", "")).strip()
+                nombre = str(fila.get("nombre_cliente") or fila.get("nombre") or "").strip()
+                correo = str(fila.get("correo_cliente") or fila.get("correo") or "").strip()
+                empresa = str(fila.get("nombre_empresa") or fila.get("empresa") or "").strip() or None
+                tel = str(fila.get("telefono_cliente") or fila.get("telefono") or "").strip() or None
+                region = str(fila.get("region_cliente") or fila.get("region") or "").strip() or None
+                comuna = str(fila.get("comuna_cliente") or fila.get("comuna") or "").strip() or None
+
+                rut_formateado = parsear_rut_chileno(rut_raw)
+                if not rut_formateado or not nombre or not valida_correo(correo):
+                    errores.append(f"[{pestana}] Fila {idx + 2}: revisa RUT, nombre o correo del cliente.")
+                    continue
+                if tel and not valida_telefono(tel):
+                    errores.append(f"[{pestana}] Fila {idx + 2}: teléfono inválido.")
+                    continue
+                if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
+                    comuna = None
+
+                sb().table("cliente").upsert({
+                    "rut": rut_formateado,
+                    "nombre_cliente": nombre,
+                    "nombre_empresa": empresa,
+                    "correo_cliente": correo,
+                    "telefono_cliente": tel,
+                    "region_cliente": region,
+                    "comuna_cliente": comuna,
+                }, on_conflict="rut").execute()
+                procesados += 1
+
+            elif es_proy:
+                nom = str(fila.get("nombre_proyecto") or fila.get("nombre") or "").strip()
+                obj = str(fila.get("objetivo", "")).strip()
+                tipo = str(fila.get("tipo_proyecto", "")).strip() or TIPOS_PROYECTO[0]
+                prio = str(fila.get("prioridad_proyecto") or fila.get("prioridad") or "Media").strip()
+                freq_val = entero(fila.get("frecuencia"))
+                urg_val = entero(fila.get("urgencia"))
+                est = norm_estado(fila.get("estado_proyecto") or fila.get("estado") or ESTADO_POR_INICIAR)
+                fini_raw = str(fila.get("fecha_inicio", "")).strip()
+                fini_dt = pd.to_datetime(fini_raw, errors="coerce") if fini_raw else pd.NaT
+
+                if not nom or not obj or pd.isna(fini_dt):
+                    errores.append(f"[{pestana}] Fila {idx + 2}: revisa nombre, objetivo o fecha_inicio del proyecto.")
+                    continue
+                if freq_val is None or freq_val not in ESCALA_1_5 or urg_val is None or urg_val not in ESCALA_1_5:
+                    errores.append(f"[{pestana}] Fila {idx + 2}: frecuencia y urgencia deben ser de 1 a 5.")
+                    continue
+
+                fterm_raw = str(fila.get("fecha_termino_estimada") or fila.get("fecha_fin") or "").strip()
+                fterm_dt = pd.to_datetime(fterm_raw, errors="coerce") if fterm_raw else pd.NaT
+                pres_raw = str(fila.get("presupuesto", "")).strip()
+                pres_val, _ = parsear_presupuesto(pres_raw) if pres_raw else (None, None)
+
+                payload = {
+                    "id_cliente": entero(fila.get("id_cliente")),
+                    "id_proyecto_origen": entero(fila.get("id_proyecto_origen")),
+                    "nombre_proyecto": nom,
+                    "objetivo": obj,
+                    "tipo_proyecto": tipo,
+                    "prioridad_proyecto": prio,
+                    "frecuencia": freq_val,
+                    "impacto": entero(fila.get("impacto")),
+                    "urgencia": urg_val,
+                    "factibilidad": entero(fila.get("factibilidad")),
+                    "estado_proyecto": est,
+                    "fecha_inicio": fini_dt.date().isoformat(),
+                    "fecha_termino_estimada": fterm_dt.date().isoformat() if not pd.isna(fterm_dt) else None,
+                    "presupuesto": pres_val,
+                }
+                idp_sheet = entero(fila.get("id_proyecto"))
+                if idp_sheet is not None:
+                    res_up = sb().table("proyecto").upsert({**payload, "id_proyecto": idp_sheet}, on_conflict="id_proyecto").execute()
+                else:
+                    res_up = sb().table("proyecto").insert(payload).execute()
+                idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_sheet
+                if idp_saved is not None:
+                    ids_agendar.append(idp_saved)
+                procesados += 1
+
+        if ids_agendar:
+            agendar_proyectos(ids_agendar)
+
+    registrar_carga_log(
+        nombre_archivo="sincronizacion_google_sheets",
+        tipo_plantilla="General",
+        estado_carga="completada" if procesados > 0 and not errores else ("parcial" if procesados > 0 else "error"),
+        filas_total=procesados + len(errores),
+        errores=errores,
+    )
+
+    if procesados > 0:
+        invalidar()
+        st.success(f"Sincronización completada: {procesados} registro(s) actualizados desde Google Sheets.")
+    elif not errores:
+        st.warning("No se encontraron registros nuevos para sincronizar en Google Sheets.")
+    if errores:
+        st.warning("Observaciones en la sincronización:\n- " + "\n- ".join(errores))
+
+
+def pg_planillas():
+    encabezado(
+        "Cargar planillas",
+        "Sincroniza desde Google Sheets y descarga la planilla consolidada con todo lo registrado.",
+    )
+    with st.container(key="panel_planillas"):
+        panel_cab(
+            "Sincronización con Google Sheets",
+            "Todo lo registrado en la app se guarda automáticamente en la planilla.",
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button(
+                "Sincronizar desde Google Sheets",
+                type="primary",
+                icon=":material/sync:",
+                key="btn_sync_sheets_general",
+                use_container_width=True,
+            ):
+                sincronizar_planilla_general_sheets()
+        with c2:
+            st.download_button(
+                "Descargar planilla",
+                planilla_completa_excel(),
+                file_name=f"planilla_general_{hoy_agenda():%Y%m%d}.xlsx",
+                icon=":material/download:",
+                key="btn_descargar_planilla_general",
+                use_container_width=True,
+            )
+
+        df_preview = construir_dataframe_planilla_completa()
+        st.caption(f"{len(df_preview)} registro(s) disponibles en la planilla.")
+        if not df_preview.empty:
+            st.dataframe(df_preview, use_container_width=True, hide_index=True)
     pie_admin()
 
 
@@ -2809,7 +2768,6 @@ def limpiar_filtros(prefijo: str):
 
 
 def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
-    """Marca o desmarca una etapa en proyecto_etapa y actualiza el estado del proyecto."""
     _, por_nom = mapa_etapas()
     try:
         if ya_completada:
@@ -2973,8 +2931,7 @@ def pg_proyectos():
         v = v[v["prioridad_proyecto"].fillna("").str.lower() == pri.lower()]
     v = v.sort_values("fecha_inicio", ascending=False, na_position="last")
 
-    with st.container(key="panel_lista_proy"):
-        panel_cab("Listado de proyectos", f"{len(v)} de {len(p)} proyectos")
+    with st.expander(f"Listado de proyectos ({len(v)} de {len(p)})", expanded=False):
         lista_proyectos(v)
 
     pe = consulta("proyecto_etapa")
@@ -2989,7 +2946,7 @@ def pg_proyectos():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Clientes (Región -> Comuna cascada + escritura automática a Sheet)
+#  ADMINISTRACIÓN · Clientes
 # ══════════════════════════════════════════════════════════════════════
 def al_cambiar_region():
     ss["nc_comuna"] = None
@@ -2997,22 +2954,27 @@ def al_cambiar_region():
 
 def registrar_cliente():
     s = ss
+    campos_malos: list[str] = []
     err: dict[str, str] = {}
     rut_formateado = parsear_rut_chileno(s.get("nc_rut"))
 
     if not (s.get("nc_nombre") or "").strip():
         err["nc_nombre"] = "Ingresa el nombre del cliente."
+        campos_malos.append("Nombre del cliente")
     if not rut_formateado:
         err["nc_rut"] = "Ingresa un RUT válido (Ej: 12.345.678-9 o 123456789)."
+        campos_malos.append("RUT")
 
     if not valida_correo(s.get("nc_correo", "")):
         err["nc_correo"] = "Ingresa un correo electrónico válido."
+        campos_malos.append("Correo electrónico")
     if s.get("nc_tel") and not valida_telefono(s["nc_tel"]):
         err["nc_tel"] = "Ingresa un teléfono válido."
+        campos_malos.append("Teléfono")
 
     s["errores"] = err
     if err:
-        s["resultado_cli"] = None
+        s["resultado_cli"] = ("error", f"Revisa los siguientes campos: {', '.join(campos_malos)}.")
         return
 
     payload = {
@@ -3027,20 +2989,29 @@ def registrar_cliente():
     try:
         res_ins = sb().table("cliente").insert(payload).execute()
         idc_nuevo = entero(((res_ins.data or [{}])[0]).get("id_cliente"))
-        fila_sheet = {**payload, "id_cliente": idc_nuevo or ""}
-        ok_sheet, msg_sheet = anexar_fila_google_sheets("clientes", fila_sheet)
+        fila_sheet = {**payload, "tipo_registro": "cliente", "id_cliente": idc_nuevo or ""}
+        guardar_en_planilla_automatico("planilla", fila_sheet)
+        anexar_fila_google_sheets("clientes", fila_sheet)
 
         invalidar()
         for k in ("nc_nombre", "nc_rut", "nc_correo", "nc_tel", "nc_empresa"):
             s[k] = ""
         s["nc_region"] = None
         s["nc_comuna"] = None
-        s["resultado_cli"] = (
-            "ok" if ok_sheet else "aviso",
-            f"Cliente registrado con RUT {rut_formateado}. Planilla: {msg_sheet}",
-        )
+        s["resultado_cli"] = ("ok", "Registro exitoso")
     except Exception as e:  # noqa: BLE001
-        s["resultado_cli"] = ("error", f"No se pudo registrar el cliente: {e}")
+        det = str(e).lower()
+        if "rut" in det:
+            campo_err = "RUT"
+        elif "correo" in det:
+            campo_err = "Correo electrónico"
+        elif "telefono" in det:
+            campo_err = "Teléfono"
+        elif "nombre" in det:
+            campo_err = "Nombre del cliente"
+        else:
+            campo_err = f"datos del cliente ({e})"
+        s["resultado_cli"] = ("error", f"Error en el campo: {campo_err}.")
 
 
 def lista_clientes_html(df: pd.DataFrame, conteo: dict):
@@ -3077,7 +3048,7 @@ def pg_clientes():
 
     r = ss.get("resultado_cli")
     if r:
-        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else ("error" if r[0] == "error" else "base"))
+        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else "error")
 
     with st.expander("Registrar cliente", expanded=bool(ss.get("errores"))):
         err = ss.get("errores", {})
@@ -3197,6 +3168,19 @@ def pg_tutorias():
                             for d in dias_tut_sel
                         ]
                         sb().table("tutoria_horario").insert(filas_hor).execute()
+
+                    for d in dias_tut_sel:
+                        guardar_en_planilla_automatico("planilla", {
+                            "tipo_registro": "tutoria",
+                            "id_tutoria": idt or "",
+                            "nombre": tnom.strip(),
+                            "dia": d,
+                            "fecha_inicio": tf_ini.isoformat(),
+                            "fecha_fin": tf_fin.isoformat(),
+                            "hora_inicio": thi.strftime("%H:%M"),
+                            "hora_fin": thf.strftime("%H:%M"),
+                        })
+
                     ss["_limpiar_tut_nom"] = True
                     invalidar()
                     ss["tut_msg"] = ("ok", f"Tutoría registrada correctamente para {', '.join(dias_tut_sel)}.")
@@ -3241,7 +3225,7 @@ def pg_tutorias():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Personal
+#  ADMINISTRACIÓN · Personal (incluye vigente_hasta y guardado automático)
 # ══════════════════════════════════════════════════════════════════════
 def pg_personal():
     hoy = date.today()
@@ -3261,7 +3245,7 @@ def pg_personal():
     c1, c2 = st.columns(2)
     with c1:
         with st.container(key="panel_pers_jornada"):
-            panel_cab("Horario de trabajo", "Define tu jornada laboral semanal vigente.")
+            panel_cab("Horario de trabajo", "Define tu jornada laboral semanal y su vigencia.")
             todos_ht = st.checkbox("Seleccionar todos los días", key="ht_todos_dias")
             hdias_sel = st.multiselect(
                 "Días de la semana",
@@ -3273,12 +3257,16 @@ def pg_personal():
             hh1, hh2 = st.columns(2)
             hhi = hh1.time_input("Inicio jornada", value=time(9, 0), key="ht_hi")
             hhf = hh2.time_input("Fin jornada", value=time(18, 0), key="ht_hf")
-            hv_desde = st.date_input("Vigente desde", value=hoy, format="DD/MM/YYYY", key="ht_vdesde")
+            v1, v2 = st.columns(2)
+            hv_desde = v1.date_input("Vigente desde", value=hoy, format="DD/MM/YYYY", key="ht_vdesde")
+            hv_hasta = v2.date_input("Vigente hasta (opcional)", value=None, format="DD/MM/YYYY", key="ht_vhasta")
             if st.button("Guardar horario laboral", type="primary", icon=":material/check:", key="btn_reg_ht", use_container_width=True):
                 if not hdias_sel:
                     st.error("Selecciona al menos un día de la semana.")
                 elif hhi >= hhf:
                     st.error("La hora de inicio debe ser anterior a la hora de fin.")
+                elif hv_hasta is not None and hv_hasta < hv_desde:
+                    st.error("La fecha «Vigente hasta» no puede ser anterior a «Vigente desde».")
                 else:
                     try:
                         filas_ht = [
@@ -3287,6 +3275,7 @@ def pg_personal():
                                 "hora_inicio": hhi.strftime("%H:%M:%S"),
                                 "hora_fin": hhf.strftime("%H:%M:%S"),
                                 "vigente_desde": hv_desde.isoformat(),
+                                "vigente_hasta": hv_hasta.isoformat() if hv_hasta is not None else None,
                                 "activo": True,
                             }
                             for d in hdias_sel
@@ -3312,14 +3301,21 @@ def pg_personal():
             if st.button("Registrar bloqueo", type="primary", icon=":material/block:", key="btn_reg_blq", use_container_width=True):
                 if bf_fin >= bf_ini:
                     try:
-                        sb().table("bloqueo_horario").insert({
+                        payload_blq = {
                             "tipo": btipo.strip().lower(),
                             "motivo": (bmot or "").strip() or None,
                             "fecha_inicio": bf_ini.isoformat(),
                             "fecha_fin": bf_fin.isoformat(),
                             "hora_inicio": bhi.strftime("%H:%M:%S") if bhi else None,
                             "hora_fin": bhf.strftime("%H:%M:%S") if bhf else None,
-                        }).execute()
+                        }
+                        res_blq = sb().table("bloqueo_horario").insert(payload_blq).execute()
+                        id_blq = entero(((res_blq.data or [{}])[0]).get("id_bloqueo"))
+                        guardar_en_planilla_automatico("planilla", {
+                            **payload_blq,
+                            "tipo_registro": "bloqueo_horario",
+                            "id_bloqueo": id_blq or "",
+                        })
                         msg_reag = reagendar_por_bloqueo(bf_ini, bf_fin, bhi, bhf)
                         ss["_limpiar_blq_mot"] = True
                         invalidar()
@@ -3401,8 +3397,11 @@ def pg_personal():
                     axis=1,
                 )
                 v_ht["Vigente desde"] = v_ht["vigente_desde"].map(fecha_txt)
-                st.dataframe(v_ht[["Día", "Horario", "Vigente desde", "activo"]].rename(columns={"activo": "Activo"}),
-                             use_container_width=True, hide_index=True)
+                v_ht["Vigente hasta"] = v_ht["vigente_hasta"].map(fecha_txt)
+                st.dataframe(
+                    v_ht[["Día", "Horario", "Vigente desde", "Vigente hasta", "activo"]].rename(columns={"activo": "Activo"}),
+                    use_container_width=True, hide_index=True,
+                )
         with d_b:
             md('<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario registrados</div>')
             if blq_df.empty:
@@ -3663,7 +3662,7 @@ def pg_informes():
        f'<span class="ctx">{total} proyectos · {n[ESTADO_EN_CURSO]} en curso · {n[ESTADO_TERMINADO]} terminados · {n[ESTADO_POR_INICIAR]} por iniciar</span></div>')
     with st.container(key="panel_inf_proy"):
         panel_cab("Estado y avance", "Vista general de la cartera de proyectos y su avance acumulado.")
-        donut([("En curso", n[ESTADO_EN_CURSO], C_EN_CURSO), ("Terminados", n[ESTADO_TERMINADO], C_TERMINADO),
+        donut([("En curso", n[ESTADO_EN_CURSO], C_EN_CURSO), ("Terminado", n[ESTADO_TERMINADO], C_TERMINADO),
                ("Por iniciar", n[ESTADO_POR_INICIAR], C_POR_INICIAR)], str(total), "proyectos")
         md(f'<div class="nota-pie">{n[ESTADO_EN_CURSO]} proyectos están en curso, {n[ESTADO_TERMINADO]} ya fueron entregados '
            f'y {n[ESTADO_POR_INICIAR]} esperan iniciar.</div>')
@@ -3693,7 +3692,7 @@ def pg_informes():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ENVÍO GRATUITO DE CORREO DESDE CLIENTE AL ADMINISTRADOR (APPS SCRIPT + GMAIL)
+#  ENVÍO GRATUITO DE CORREO DESDE CLIENTE AL ADMINISTRADOR
 # ══════════════════════════════════════════════════════════════════════
 def obtener_correo_admin_destino() -> str:
     adm = consulta("administrador")
@@ -3706,7 +3705,6 @@ def obtener_correo_admin_destino() -> str:
 
 
 def url_redactar_gmail(destinatario: str, asunto: str, cuerpo: str) -> str:
-    """Genera URL directa para redactar en Gmail Web (evita que se abra Outlook)."""
     params = {
         "view": "cm",
         "fs": "1",
@@ -3723,7 +3721,6 @@ def enviar_correo_cliente_a_admin(
     cuerpo: str,
     proyecto_nom: str | None,
 ) -> dict:
-    """Envía el correo al administrador vía SMTP de Gmail y entrega enlace a Gmail Web."""
     correo_admin = str(st.secrets.get("ADMIN_EMAIL") or obtener_correo_admin_destino()).strip()
     correo_cli = (limpio(cliente_info.get("correo_cliente")) or "").strip()
     nombre_cli = (limpio(cliente_info.get("nombre_cliente")) or "Cliente").strip()
@@ -3869,7 +3866,7 @@ def pg_cliente_inicio():
         '<div class="kpis">'
         + kpi("Mis proyectos", str(len(p)), "Proyectos asociados a tu cuenta", True)
         + kpi("En curso", str(n[ESTADO_EN_CURSO]), "Con trabajo activo")
-        + kpi("Terminados", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
+        + kpi("Terminado", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
         + kpi("Avance promedio", f"{avance_prom:.0f} %", "Avance global por etapas")
         + "</div>"
     )
@@ -3923,8 +3920,9 @@ def pg_cliente_inicio():
                         "mensaje": cuerpo_m.strip(),
                         "estado_envio": estado_db,
                     }).execute()
-                except Exception:  # noqa: BLE001
-                    pass
+                    invalidar()
+                except Exception as e_msg:  # noqa: BLE001
+                    st.warning(f"No se pudo guardar el mensaje en historial: {e_msg}")
 
                 if res_mail["enviado"]:
                     for k in ("msg_asunto", "msg_cuerpo"):
