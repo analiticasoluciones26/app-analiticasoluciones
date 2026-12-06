@@ -268,6 +268,7 @@ ss = st.session_state
 ss.setdefault("pantalla", "inicio")
 ss.setdefault("rol", None)
 ss.setdefault("usuario", None)
+ss.setdefault("admin_menu_movil_abierto", False)
 
 # ══════════════════════════════════════════════════════════════════════
 #  UTILIDADES
@@ -474,6 +475,7 @@ def logo_html(size: int = 72) -> str:
 
 def ir(pantalla: str):
     ss["pantalla"] = pantalla
+    ss["admin_menu_movil_abierto"] = False
     for k in (
         "errores", "resultado", "resultado_cli", "resultado_pf",
         "planilla_estado", "resultado_msg", "login_error",
@@ -1682,6 +1684,26 @@ div[data-baseweb="select"] div { font-size: 13px; }
     .block-container, [data-testid="stMainBlockContainer"] { padding: 18px 16px 20px 16px !important; }
     .st-key-card_elige, .st-key-card_login { padding: 24px !important; }
 }
+.st-key-admin_mobile_nav { display: none; }
+@media (max-width: 768px) {
+    [data-testid="stSidebar"] { display: none !important; }
+    .st-key-admin_mobile_nav { display: block; margin-bottom: 12px; }
+    .st-key-admin_mobile_nav > [data-testid="stVerticalBlock"] { gap: 8px; }
+    .st-key-admin_mobile_menu_toggle button {
+        width: 48px !important; min-width: 48px; padding: 0 !important;
+        justify-content: center !important;
+    }
+    .st-key-admin_mobile_menu_toggle button p { font-size: 0 !important; }
+    .st-key-admin_mobile_menu_toggle button [data-testid="stIconMaterial"] {
+        font-size: 24px !important;
+    }
+    .st-key-admin_mobile_menu {
+        background: #fff; border: 1px solid #e5e7f0; border-radius: 12px;
+        padding: 12px; box-shadow: 0 4px 16px rgba(41,38,92,.08);
+    }
+    .st-key-admin_mobile_menu [data-testid="stElementContainer"],
+    .st-key-admin_mobile_menu button { width: 100% !important; }
+}
 </style>
 """
 
@@ -2022,7 +2044,32 @@ def pg_login(rol: str):
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · barra lateral
 # ══════════════════════════════════════════════════════════════════════
+def alternar_menu_admin_movil():
+    ss["admin_menu_movil_abierto"] = not ss["admin_menu_movil_abierto"]
+
+
 def sidebar_admin():
+    with st.container(key="admin_mobile_nav"):
+        st.button(
+            "Abrir menú de administración" if not ss["admin_menu_movil_abierto"] else "Cerrar menú",
+            key="admin_mobile_menu_toggle",
+            icon=":material/menu:" if not ss["admin_menu_movil_abierto"] else ":material/close:",
+            on_click=alternar_menu_admin_movil,
+        )
+        if ss["admin_menu_movil_abierto"]:
+            with st.container(key="admin_mobile_menu"):
+                md(f'<div class="admin-id">{svg("shield", 14, NAVY)}<span>ADMINISTRACIÓN</span></div>')
+                for pid, nombre, icono in NAV_ADMIN:
+                    st.button(
+                        nombre, key=f"admin_mobile_nav_{pid}", icon=icono,
+                        type="primary" if ss["pantalla"] == pid else "secondary",
+                        on_click=ir, args=(pid,),
+                    )
+                st.button(
+                    "Cerrar sesión", key="admin_mobile_nav_logout",
+                    icon=":material/logout:", on_click=cerrar_sesion,
+                )
+
     with st.sidebar:
         render_logo_centrado(width=112)
         md(f'<div class="admin-id">{svg("shield", 14, NAVY)}<span>ADMINISTRACIÓN</span></div>')
