@@ -6,7 +6,7 @@ Ejecutar local:  py -m streamlit run app.py
 Estructura esperada:
     app.py
     requirements.txt
-    .streamlit/secrets.toml     (SUPABASE_URL, SUPABASE_KEY, opcional SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS)
+    .streamlit/secrets.toml
     assets/logoAS.png
 """
 from __future__ import annotations
@@ -15,11 +15,14 @@ import base64
 import calendar
 import html as _html
 import io
+import json
 import re
-import smtplib
+import urllib.parse
+import urllib.request
 from datetime import date, datetime, time, timedelta
-from email.message import EmailMessage
 from pathlib import Path
+import smtplib
+from email.message import EmailMessage
 
 import pandas as pd
 import streamlit as st
@@ -27,10 +30,11 @@ from PIL import Image
 from supabase import Client, create_client
 
 # ══════════════════════════════════════════════════════════════════════
-#  CONFIGURACIÓN  (alineada con el esquema real de Supabase)
+#  CONFIGURACIÓN  (alineada con el esquema real de Supabase y Google Sheets)
 # ══════════════════════════════════════════════════════════════════════
 BASE_DIR = Path(__file__).resolve().parent
 LOGO_PATH = BASE_DIR / "assets" / "logoAS.png"
+DEFAULT_SHEET_ID = "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg"
 
 ESTADO_POR_INICIAR = "pausado"
 ESTADO_EN_CURSO = "activo"
@@ -546,6 +550,76 @@ def mapa_etapas() -> tuple[dict[int, tuple[str, int]], dict[str, int]]:
 
 
 # ══════════════════════════════════════════════════════════════════════
+#  GOOGLE SHEETS (lectura y escritura automática por pestaña)
+# ══════════════════════════════════════════════════════════════════════
+def obtener_sheet_id() -> str:
+    return str(st.secrets.get("SHEET_CLIENTES_ID", DEFAULT_SHEET_ID)).strip() or DEFAULT_SHEET_ID
+
+
+def leer_pestana_sheets(pestana: str) -> pd.DataFrame:
+    """Lee una pestaña específica (ej: 'clientes' o 'proyecto') desde Google Sheets vía export CSV."""
+    sheet_id = obtener_sheet_id()
+    pestana_enc = urllib.parse.quote(pestana.strip())
+    url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={pestana_enc}"
+    return pd.read_csv(url_sheet, dtype=str).fillna("")
+
+
+def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
+    """
+    Intenta anexar automáticamente un registro a la pestaña de Google Sheets
+    usando un Apps Script Webhook (`GOOGLE_APPS_SCRIPT_WEBHOOK_URL`) o una Service Account (`GOOGLE_SERVICE_ACCOUNT_JSON`).
+    """
+    webhook_url = str(st.secrets.get("GOOGLE_APPS_SCRIPT_WEBHOOK_URL", "")).strip()
+    sheet_id = obtener_sheet_id()
+
+    if webhook_url:
+        try:
+            payload_bytes = json.dumps({
+                "accion": "anexar_fila",
+                "sheet_id": sheet_id,
+                "pestana": pestana,
+                "fila": fila,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                webhook_url,
+                data=payload_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+            return True, f"Agregado a la pestaña «{pestana}» en Google Sheets." + (f" ({body.strip()})" if body.strip() else "")
+        except Exception as e:  # noqa: BLE001
+            return False, f"No se pudo enviar a Google Sheets vía webhook ({e})."
+
+    sa_raw = st.secrets.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if sa_raw:
+        try:
+            import gspread
+            from google.oauth2.service_account import Credentials
+
+            sa_info = json.loads(sa_raw) if isinstance(sa_raw, str) else dict(sa_raw)
+            scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+            creds = Credentials.from_service_account_info(sa_info, scopes=scopes)
+            gc = gspread.authorize(creds)
+            ws = gc.open_by_key(sheet_id).worksheet(pestana)
+            headers = ws.row_values(1)
+            if not headers:
+                headers = list(fila.keys())
+                ws.append_row(headers)
+            row_vals = [str(fila.get(h, "") if fila.get(h) is not None else "") for h in headers]
+            ws.append_row(row_vals)
+            return True, f"Agregado automáticamente a la pestaña «{pestana}» en Google Sheets."
+        except Exception as e:  # noqa: BLE001
+            return False, f"No se pudo escribir en Google Sheets ({e})."
+
+    return False, (
+        "Configura GOOGLE_APPS_SCRIPT_WEBHOOK_URL o GOOGLE_SERVICE_ACCOUNT_JSON en secrets.toml "
+        "para escribir automáticamente en Google Sheets."
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════
 #  AGENDA · reparto de horas de trabajo por proyecto (prioridad y urgencia)
 # ══════════════════════════════════════════════════════════════════════
 DURACION_SESION_MIN = 120
@@ -989,12 +1063,6 @@ def sesiones_mes(anio: int, mes: int) -> list[dict]:
             ss.setdefault("_errores_db", {})["sesion_programada"] = str(e)
             cache[clave] = []
     return cache[clave]
-
-
-def leer_clientes_sheets() -> pd.DataFrame:
-    sheet_id = st.secrets.get("SHEET_CLIENTES_ID", "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg").strip()
-    url_sheet = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
-    return pd.read_csv(url_sheet, dtype=str).fillna("")
 
 
 def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, etapas_id: dict) -> tuple[str, float, pd.DataFrame]:
@@ -2173,7 +2241,8 @@ def registrar_proyecto():
     }
     try:
         res_ins = sb().table("proyecto").insert(payload).execute()
-        nuevo_id_proy = entero((res_ins.data or [{}])[0].get("id_proyecto"))
+        fila_creada = (res_ins.data or [{}])[0]
+        nuevo_id_proy = entero(fila_creada.get("id_proyecto"))
         if nuevo_id_proy is not None:
             _, por_nom = mapa_etapas()
             filas_et = []
@@ -2198,12 +2267,17 @@ def registrar_proyecto():
                 agenda = agendar_proyectos([nuevo_id_proy])
         else:
             agenda = None
+
+        fila_sheet = {**payload, "id_proyecto": nuevo_id_proy or ""}
+        ok_sheet, msg_sheet = anexar_fila_google_sheets("proyecto", fila_sheet)
+
         invalidar()
         limpiar_registro()
         texto_ok = "El proyecto se registró correctamente."
         if agenda:
             texto_ok += " Calendario: " + agenda[1]
-        s["resultado"] = ("ok", texto_ok)
+        texto_ok += f" Planilla: {msg_sheet}"
+        s["resultado"] = ("ok" if ok_sheet else "aviso", texto_ok)
     except Exception as e:  # noqa: BLE001
         s["resultado"] = ("error", f"No se pudo registrar el proyecto: {e}")
 
@@ -2217,8 +2291,8 @@ def pg_registrar():
         banner("Registrar proyecto", "Revisa los campos nuevamente: hay datos incorrectos o campos sin completar.", "error")
     elif res and res[0] == "ok":
         banner("Registrar proyecto", res[1], "ok")
-    elif res and res[0] == "error":
-        banner("Registrar proyecto", res[1], "error")
+    elif res and res[0] in ("error", "aviso"):
+        banner("Registrar proyecto", res[1], "error" if res[0] == "error" else "base")
     else:
         banner("Registrar proyecto")
 
@@ -2318,17 +2392,19 @@ def pg_registrar():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Cargar planillas
+#  ADMINISTRACIÓN · Cargar planillas (y sincronización con Google Sheets)
 # ══════════════════════════════════════════════════════════════════════
 PLANILLAS = {
     "Clientes": {
         "tabla": "cliente",
+        "pestana_sheet": "clientes",
         "obligatorias": ["rut", "nombre_cliente", "correo_cliente"],
         "opcionales": ["nombre_empresa", "telefono_cliente", "region_cliente", "comuna_cliente"],
         "fechas": [], "enteros": [], "numericos": [],
     },
     "Proyectos": {
         "tabla": "proyecto",
+        "pestana_sheet": "proyecto",
         "obligatorias": ["nombre_proyecto", "objetivo", "tipo_proyecto", "prioridad_proyecto", "estado_proyecto", "fecha_inicio"],
         "opcionales": ["id_cliente", "id_proyecto_origen", "frecuencia", "impacto",
                        "urgencia", "factibilidad", "fecha_termino_estimada", "presupuesto"],
@@ -2338,130 +2414,137 @@ PLANILLAS = {
     },
 }
 
-CLIENTES_DEMO_5 = [
-    {
-        "rut": "18.452.910-7",
-        "nombre_cliente": "Camila Rojas Munizaga",
-        "correo_cliente": "camila.rojas@nortesur.cl",
-        "nombre_empresa": "Consultora NorteSur SpA",
-        "telefono_cliente": "+56 9 8412 3301",
-        "region_cliente": "Coquimbo",
-        "comuna_cliente": "La Serena",
-    },
-    {
-        "rut": "15.903.421-6",
-        "nombre_cliente": "Matías Contreras Vega",
-        "correo_cliente": "mcontreras@agroelqui.cl",
-        "nombre_empresa": "AgroExport Elqui Ltda.",
-        "telefono_cliente": "+56 9 7734 1190",
-        "region_cliente": "Coquimbo",
-        "comuna_cliente": "Ovalle",
-    },
-    {
-        "rut": "19.874.205-3",
-        "nombre_cliente": "Valentina Araya Pizarro",
-        "correo_cliente": "valen.araya96@gmail.com",
-        "nombre_empresa": "",
-        "telefono_cliente": "+56 9 6520 8844",
-        "region_cliente": "Coquimbo",
-        "comuna_cliente": "Coquimbo",
-    },
-    {
-        "rut": "16.320.789-3",
-        "nombre_cliente": "Sebastián Herrera Soto",
-        "correo_cliente": "sherrera@solucionespacifico.cl",
-        "nombre_empresa": "Logística Pacífico S.A.",
-        "telefono_cliente": "+56 9 9102 4567",
-        "region_cliente": "Valparaíso",
-        "comuna_cliente": "Viña del Mar",
-    },
-    {
-        "rut": "20.145.632-K",
-        "nombre_cliente": "Fernanda Tapia Olivares",
-        "correo_cliente": "fernanda.tapia.o@gmail.com",
-        "nombre_empresa": "",
-        "telefono_cliente": "+56 9 5389 7712",
-        "region_cliente": "Metropolitana de Santiago",
-        "comuna_cliente": "Providencia",
-    },
-]
 
-
-def sincronizar_clientes_sheets():
+def sincronizar_pestana_sheets(destino: str):
+    """Sincroniza la pestaña correspondiente ('clientes' o 'proyecto') del libro de Google Sheets hacia Supabase."""
+    cfg = PLANILLAS[destino]
+    pestana = cfg["pestana_sheet"]
     try:
-        df = leer_clientes_sheets()
+        df = leer_pestana_sheets(pestana)
         if df.empty:
-            st.warning("La hoja de Google Sheets no tiene filas de clientes.")
+            st.warning(f"La pestaña «{pestana}» de Google Sheets no tiene filas de datos.")
             return
 
         df.columns = [str(c).strip().lower() for c in df.columns]
-        requeridas = {"rut", "nombre_cliente", "correo_cliente"}
-        if not requeridas.issubset(set(df.columns)):
-            st.error(f"Faltan columnas obligatorias en la hoja: {', '.join(sorted(requeridas - set(df.columns)))}")
-            return
-
         procesados = 0
-        errores = []
+        errores: list[str] = []
 
-        for idx, fila in df.iterrows():
-            rut_raw = str(fila.get("rut", "")).strip()
-            nombre = str(fila.get("nombre_cliente", "")).strip()
-            correo = str(fila.get("correo_cliente", "")).strip()
-            empresa = str(fila.get("nombre_empresa", "")).strip() or None
-            tel = str(fila.get("telefono_cliente", "")).strip() or None
-            region = str(fila.get("region_cliente", "")).strip() or None
-            comuna = str(fila.get("comuna_cliente", "")).strip() or None
+        if destino == "Clientes":
+            requeridas = {"rut", "nombre_cliente", "correo_cliente"}
+            if not requeridas.issubset(set(df.columns)):
+                st.error(f"Faltan columnas obligatorias en la pestaña «{pestana}»: {', '.join(sorted(requeridas - set(df.columns)))}")
+                return
 
-            if not rut_raw and not nombre and not correo:
-                continue
+            for idx, fila in df.iterrows():
+                rut_raw = str(fila.get("rut", "")).strip()
+                nombre = str(fila.get("nombre_cliente", "")).strip()
+                correo = str(fila.get("correo_cliente", "")).strip()
+                empresa = str(fila.get("nombre_empresa", "")).strip() or None
+                tel = str(fila.get("telefono_cliente", "")).strip() or None
+                region = str(fila.get("region_cliente", "")).strip() or None
+                comuna = str(fila.get("comuna_cliente", "")).strip() or None
 
-            rut_formateado = parsear_rut_chileno(rut_raw)
-            if not rut_formateado:
-                errores.append(f"Fila {idx + 2}: RUT inválido ({rut_raw or 'vacío'}).")
-                continue
-            if not nombre:
-                errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
-                continue
-            if not valida_correo(correo):
-                errores.append(f"Fila {idx + 2}: correo inválido ({correo}).")
-                continue
-            if tel and not valida_telefono(tel):
-                errores.append(f"Fila {idx + 2}: teléfono inválido ({tel}).")
-                continue
-            if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
-                comuna = None
+                if not rut_raw and not nombre and not correo:
+                    continue
 
-            payload = {
-                "rut": rut_formateado,
-                "nombre_cliente": nombre,
-                "nombre_empresa": empresa,
-                "correo_cliente": correo,
-                "telefono_cliente": tel,
-                "region_cliente": region,
-                "comuna_cliente": comuna,
-            }
-            sb().table("cliente").upsert(payload, on_conflict="rut").execute()
-            procesados += 1
+                rut_formateado = parsear_rut_chileno(rut_raw)
+                if not rut_formateado:
+                    errores.append(f"Fila {idx + 2}: RUT inválido ({rut_raw or 'vacío'}).")
+                    continue
+                if not nombre:
+                    errores.append(f"Fila {idx + 2}: falta nombre_cliente.")
+                    continue
+                if not valida_correo(correo):
+                    errores.append(f"Fila {idx + 2}: correo inválido ({correo}).")
+                    continue
+                if tel and not valida_telefono(tel):
+                    errores.append(f"Fila {idx + 2}: teléfono inválido ({tel}).")
+                    continue
+                if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
+                    comuna = None
+
+                payload = {
+                    "rut": rut_formateado,
+                    "nombre_cliente": nombre,
+                    "nombre_empresa": empresa,
+                    "correo_cliente": correo,
+                    "telefono_cliente": tel,
+                    "region_cliente": region,
+                    "comuna_cliente": comuna,
+                }
+                sb().table("cliente").upsert(payload, on_conflict="rut").execute()
+                procesados += 1
+
+        elif destino == "Proyectos":
+            requeridas = {"nombre_proyecto", "objetivo", "tipo_proyecto", "prioridad_proyecto", "estado_proyecto", "fecha_inicio"}
+            if not requeridas.issubset(set(df.columns)):
+                st.error(f"Faltan columnas obligatorias en la pestaña «{pestana}»: {', '.join(sorted(requeridas - set(df.columns)))}")
+                return
+
+            ids_agendar: list[int] = []
+            for idx, fila in df.iterrows():
+                nom = str(fila.get("nombre_proyecto", "")).strip()
+                obj = str(fila.get("objetivo", "")).strip()
+                tipo = str(fila.get("tipo_proyecto", "")).strip() or TIPOS_PROYECTO[0]
+                prio = str(fila.get("prioridad_proyecto", "")).strip() or "Media"
+                est = norm_estado(fila.get("estado_proyecto", ""))
+                fini_raw = str(fila.get("fecha_inicio", "")).strip()
+
+                if not nom and not obj and not fini_raw:
+                    continue
+
+                fini_dt = pd.to_datetime(fini_raw, errors="coerce")
+                if not nom or not obj or pd.isna(fini_dt):
+                    errores.append(f"Fila {idx + 2}: revisa nombre_proyecto, objetivo o fecha_inicio.")
+                    continue
+
+                fterm_raw = str(fila.get("fecha_termino_estimada", "")).strip()
+                fterm_dt = pd.to_datetime(fterm_raw, errors="coerce") if fterm_raw else pd.NaT
+                pres_raw = str(fila.get("presupuesto", "")).strip()
+                pres_val, _ = parsear_presupuesto(pres_raw) if pres_raw else (None, None)
+
+                payload = {
+                    "id_cliente": entero(fila.get("id_cliente")),
+                    "id_proyecto_origen": entero(fila.get("id_proyecto_origen")),
+                    "nombre_proyecto": nom,
+                    "objetivo": obj,
+                    "tipo_proyecto": tipo,
+                    "prioridad_proyecto": prio,
+                    "frecuencia": entero(fila.get("frecuencia")),
+                    "impacto": entero(fila.get("impacto")),
+                    "urgencia": entero(fila.get("urgencia")),
+                    "factibilidad": entero(fila.get("factibilidad")),
+                    "estado_proyecto": est,
+                    "fecha_inicio": fini_dt.date().isoformat(),
+                    "fecha_termino_estimada": fterm_dt.date().isoformat() if not pd.isna(fterm_dt) else None,
+                    "presupuesto": pres_val,
+                }
+                idp_sheet = entero(fila.get("id_proyecto"))
+                if idp_sheet is not None:
+                    res_up = sb().table("proyecto").upsert({**payload, "id_proyecto": idp_sheet}, on_conflict="id_proyecto").execute()
+                else:
+                    res_up = sb().table("proyecto").insert(payload).execute()
+                idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_sheet
+                if idp_saved is not None:
+                    ids_agendar.append(idp_saved)
+                procesados += 1
+
+            if ids_agendar:
+                agendar_proyectos(ids_agendar)
 
         if procesados > 0:
             invalidar()
-            st.success(f"Se sincronizaron {procesados} cliente(s) desde Google Sheets.")
+            st.success(f"Se sincronizaron {procesados} registro(s) desde la pestaña «{pestana}» de Google Sheets.")
         if errores:
             st.warning("Algunas filas no se importaron:\n- " + "\n- ".join(errores))
     except Exception as e:  # noqa: BLE001
-        st.error(f"No se pudo sincronizar desde Google Sheets: {e}")
+        st.error(f"No se pudo sincronizar desde la pestaña «{pestana}»: {e}")
 
 
 def plantilla_excel(destino: str) -> bytes:
     cfg = PLANILLAS[destino]
     buf = io.BytesIO()
-    pd.DataFrame(columns=cfg["obligatorias"] + cfg["opcionales"]).to_excel(buf, index=False, sheet_name=destino)
-    return buf.getvalue()
-
-
-def plantilla_clientes_demo_excel() -> bytes:
-    buf = io.BytesIO()
-    pd.DataFrame(CLIENTES_DEMO_5).to_excel(buf, index=False, sheet_name="Clientes")
+    pd.DataFrame(columns=cfg["obligatorias"] + cfg["opcionales"]).to_excel(buf, index=False, sheet_name=cfg["pestana_sheet"])
     return buf.getvalue()
 
 
@@ -2575,27 +2658,28 @@ def pg_planillas():
         extra_ag = f" {estado[3]}" if len(estado) > 3 and estado[3] else ""
         banner("Cargar planillas", f"Planilla cargada: se importaron {estado[1]} filas en {estado[2]}.{extra_ag}", "ok")
     else:
-        banner("Cargar planillas", "Importa clientes o proyectos de forma masiva desde un archivo Excel o CSV.")
+        banner("Cargar planillas", "Sincroniza desde las pestañas de Google Sheets (clientes / proyecto) o sube un archivo Excel/CSV.")
 
     with st.container(key="panel_planillas"):
-        panel_cab("Archivo de planilla", "Elige el destino, revisa las columnas esperadas y sube tu archivo.")
-        destino = st.radio("Destino de los datos", list(PLANILLAS), horizontal=True, key="pl_destino")
+        panel_cab("Planilla y Google Sheets", "Selecciona el módulo para sincronizar desde Google Sheets o subir un archivo.")
+        destino = st.radio("Módulo de planilla", list(PLANILLAS), horizontal=True, key="pl_destino")
         cfg = PLANILLAS[destino]
         md(
-            f'<div class="aviso">{svg("info", 18)}<span><b>Columnas obligatorias:</b> {esc(", ".join(cfg["obligatorias"]))}. '
+            f'<div class="aviso">{svg("info", 18)}<span><b>Pestaña Google Sheets:</b> «{esc(cfg["pestana_sheet"])}» · '
+            f'<b>Obligatorias:</b> {esc(", ".join(cfg["obligatorias"]))}. '
             f'<b>Opcionales:</b> {esc(", ".join(cfg["opcionales"]))}.</span></div>'
         )
-        d1, d2 = st.columns([1.4, 2.2])
+        d1, d2 = st.columns([1.6, 1.4])
         with d1:
-            st.download_button("Descargar plantilla vacía", plantilla_excel(destino),
-                               file_name=f"plantilla_{destino.lower()}.xlsx",
-                               icon=":material/download:", key="dl_plantilla", use_container_width=True)
+            if st.button(f"Sincronizar «{cfg['pestana_sheet']}» desde Google Sheets", type="primary",
+                         icon=":material/sync:", key="btn_sync_sheets_planilla", use_container_width=True):
+                sincronizar_pestana_sheets(destino)
         with d2:
-            if destino == "Clientes":
-                st.download_button("Descargar planilla de prueba (5 clientes)", plantilla_clientes_demo_excel(),
-                                   file_name="clientes_prueba_5.xlsx",
-                                   icon=":material/table_view:", key="dl_plantilla_demo", use_container_width=True)
-        archivo = st.file_uploader("Selecciona o arrastra tu planilla", type=["xlsx", "csv"], key="pl_archivo")
+            st.download_button("Descargar plantilla vacía", plantilla_excel(destino),
+                               file_name=f"plantilla_{cfg['pestana_sheet']}.xlsx",
+                               icon=":material/download:", key="dl_plantilla", use_container_width=True)
+
+        archivo = st.file_uploader("O selecciona o arrastra tu planilla local", type=["xlsx", "csv"], key="pl_archivo")
 
         df = None
         if archivo is not None:
@@ -2834,7 +2918,7 @@ def pg_proyectos():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Clientes (Región -> Comuna cascada)
+#  ADMINISTRACIÓN · Clientes (Región -> Comuna cascada + escritura automática a Sheet)
 # ══════════════════════════════════════════════════════════════════════
 def al_cambiar_region():
     ss["nc_comuna"] = None
@@ -2870,13 +2954,20 @@ def registrar_cliente():
         "comuna_cliente": s.get("nc_comuna"),
     }
     try:
-        sb().table("cliente").insert(payload).execute()
+        res_ins = sb().table("cliente").insert(payload).execute()
+        idc_nuevo = entero(((res_ins.data or [{}])[0]).get("id_cliente"))
+        fila_sheet = {**payload, "id_cliente": idc_nuevo or ""}
+        ok_sheet, msg_sheet = anexar_fila_google_sheets("clientes", fila_sheet)
+
         invalidar()
         for k in ("nc_nombre", "nc_rut", "nc_correo", "nc_tel", "nc_empresa"):
             s[k] = ""
         s["nc_region"] = None
         s["nc_comuna"] = None
-        s["resultado_cli"] = ("ok", f"Cliente registrado con RUT {rut_formateado}.")
+        s["resultado_cli"] = (
+            "ok" if ok_sheet else "aviso",
+            f"Cliente registrado con RUT {rut_formateado}. Planilla: {msg_sheet}",
+        )
     except Exception as e:  # noqa: BLE001
         s["resultado_cli"] = ("error", f"No se pudo registrar el cliente: {e}")
 
@@ -2915,7 +3006,7 @@ def pg_clientes():
 
     r = ss.get("resultado_cli")
     if r:
-        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else "error")
+        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else ("error" if r[0] == "error" else "base"))
 
     with st.expander("Registrar cliente", expanded=bool(ss.get("errores"))):
         err = ss.get("errores", {})
@@ -2956,9 +3047,6 @@ def pg_clientes():
                 disabled=not bool(reg_sel),
             )
         st.button("Registrar cliente", type="primary", icon=":material/add:", on_click=registrar_cliente, key="btn_reg_cli")
-
-    if st.button("Sincronizar desde Google Sheets", type="primary", icon=":material/sync:", key="btn_sync_sheets_cli"):
-        sincronizar_clientes_sheets()
 
     with st.container(key="panel_filtros_cli"):
         q = st.text_input("Buscar", key="fc_q", placeholder="Buscar por RUT, nombre, empresa o correo")
@@ -3534,7 +3622,7 @@ def pg_informes():
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ENVÍO DE CORREO DESDE CLIENTE AL ADMINISTRADOR
+#  ENVÍO GRATUITO DE CORREO DESDE CLIENTE AL ADMINISTRADOR (APPS SCRIPT + GMAIL)
 # ══════════════════════════════════════════════════════════════════════
 def obtener_correo_admin_destino() -> str:
     adm = consulta("administrador")
@@ -3546,47 +3634,95 @@ def obtener_correo_admin_destino() -> str:
     return str(st.secrets.get("ADMIN_EMAIL", "analiticasoluciones2026@gmail.com"))
 
 
-def enviar_correo_cliente_a_admin(cliente_info: dict, asunto: str, cuerpo: str, proyecto_nom: str | None) -> tuple[bool, str]:
-    correo_admin = obtener_correo_admin_destino()
+def url_redactar_gmail(destinatario: str, asunto: str, cuerpo: str) -> str:
+    """Genera URL directa para redactar en Gmail Web (evita que se abra Outlook)."""
+    params = {
+        "view": "cm",
+        "fs": "1",
+        "to": (destinatario or "").strip(),
+        "su": (asunto or "").strip(),
+        "body": (cuerpo or "").strip(),
+    }
+    return "https://mail.google.com/mail/?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+def enviar_correo_cliente_a_admin(
+    cliente_info: dict,
+    asunto: str,
+    cuerpo: str,
+    proyecto_nom: str | None,
+) -> dict:
+    """Envía el correo al administrador vía SMTP de Gmail y entrega enlace a Gmail Web."""
+    correo_admin = str(st.secrets.get("ADMIN_EMAIL") or obtener_correo_admin_destino()).strip()
     correo_cli = (limpio(cliente_info.get("correo_cliente")) or "").strip()
     nombre_cli = (limpio(cliente_info.get("nombre_cliente")) or "Cliente").strip()
     rut_cli = (limpio(cliente_info.get("rut")) or "").strip()
 
-    asunto_full = f"[Portal Analítica Soluciones] {asunto}" + (f" · Proyecto: {proyecto_nom}" if proyecto_nom else "")
+    asunto_full = f"[Portal Analítica Soluciones] {asunto.strip()}" + (
+        f" · Proyecto: {proyecto_nom}" if proyecto_nom else ""
+    )
     texto_full = (
         f"Mensaje enviado desde el Portal de Clientes de Analítica Soluciones.\n\n"
         f"Cliente: {nombre_cli} (RUT: {rut_cli})\n"
         f"Correo del cliente: {correo_cli}\n"
         f"Proyecto relacionado: {proyecto_nom or 'General'}\n"
-        f"------------------------------------------------------------\n\n"
-        f"{cuerpo}\n"
+        f"{'-' * 60}\n\n"
+        f"{cuerpo.strip()}\n"
     )
 
-    smtp_host = st.secrets.get("SMTP_HOST")
+    gmail_url = url_redactar_gmail(correo_admin, asunto_full, texto_full)
+
+    smtp_host = str(st.secrets.get("SMTP_HOST", "smtp.gmail.com")).strip()
     smtp_port = int(st.secrets.get("SMTP_PORT", 587))
-    smtp_user = st.secrets.get("SMTP_USER")
-    smtp_pass = st.secrets.get("SMTP_PASS")
+    smtp_user = str(st.secrets.get("SMTP_USER", "")).strip()
+    smtp_pass = str(st.secrets.get("SMTP_PASS", "")).strip().replace(" ", "")
 
-    if smtp_host and smtp_user and smtp_pass:
-        try:
-            msg = EmailMessage()
-            msg["Subject"] = asunto_full
-            msg["From"] = f"{nombre_cli} <{smtp_user}>"
-            msg["To"] = correo_admin
-            if correo_cli:
-                msg["Reply-To"] = correo_cli
-            msg.set_content(texto_full)
+    if not smtp_user or not smtp_pass:
+        return {
+            "enviado": False,
+            "gmail_url": gmail_url,
+            "mensaje": (
+                f"Falta SMTP_USER o SMTP_PASS en secrets.toml. "
+                f"Puedes abrir Gmail directamente para escribir a {correo_admin}."
+            ),
+        }
 
-            with smtplib.SMTP(str(smtp_host), smtp_port, timeout=15) as server:
-                server.starttls()
-                server.login(str(smtp_user), str(smtp_pass))
-                server.send_message(msg)
-            return True, f"Correo enviado directamente a {correo_admin} (con respuesta dirigida a {correo_cli})."
-        except Exception as e:  # noqa: BLE001
-            return False, f"No se pudo despachar por SMTP ({e}), pero el mensaje quedó guardado en el portal."
+    try:
+        msg = EmailMessage()
+        msg["Subject"] = asunto_full
+        msg["From"] = smtp_user
+        msg["To"] = correo_admin
+        if correo_cli and valida_correo(correo_cli):
+            msg["Reply-To"] = correo_cli
+        msg.set_content(texto_full)
 
-    return False, correo_admin
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
 
+        return {
+            "enviado": True,
+            "gmail_url": gmail_url,
+            "mensaje": f"Correo enviado correctamente a {correo_admin}.",
+        }
+    except smtplib.SMTPAuthenticationError:
+        return {
+            "enviado": False,
+            "gmail_url": gmail_url,
+            "mensaje": (
+                "Error de autenticación SMTP: verifica que SMTP_PASS sea una Contraseña de aplicación "
+                f"válida de Gmail para {smtp_user}."
+            ),
+        }
+    except Exception as e:  # noqa: BLE001
+        return {
+            "enviado": False,
+            "gmail_url": gmail_url,
+            "mensaje": f"No se pudo enviar automáticamente ({e}). Puedes abrir Gmail directamente.",
+        }
 
 # ══════════════════════════════════════════════════════════════════════
 #  PORTAL DEL CLIENTE
@@ -3702,32 +3838,36 @@ def pg_cliente_inicio():
 
         if st.button("Enviar correo al administrador", type="primary", icon=":material/send:", key="btn_enviar_msg"):
             if not (asunto_m or "").strip() or not (cuerpo_m or "").strip():
-                ss["resultado_msg"] = ("error", "Completa el asunto y el mensaje antes de enviar.")
+                ss["resultado_msg"] = ("error", "Completa el asunto y el mensaje antes de enviar.", None)
             else:
                 proy_nom = opts_proy.get(entero(sel_p)) if sel_p is not None else None
-                enviado_smtp, info_smtp = enviar_correo_cliente_a_admin(u, asunto_m.strip(), cuerpo_m.strip(), proy_nom)
+                res_mail = enviar_correo_cliente_a_admin(u, asunto_m, cuerpo_m, proy_nom)
+                estado_db = "Enviado" if res_mail["enviado"] else "Pendiente/Gmail"
                 try:
                     sb().table("mensaje_contacto").insert({
                         "id_cliente": entero(u.get("id_cliente")),
                         "id_proyecto": entero(sel_p),
                         "asunto": asunto_m.strip(),
                         "mensaje": cuerpo_m.strip(),
-                        "estado_envio": "Enviado" if enviado_smtp else "Error SMTP",
+                        "estado_envio": estado_db,
                     }).execute()
                 except Exception:  # noqa: BLE001
                     pass
 
-                if enviado_smtp:
+                if res_mail["enviado"]:
                     for k in ("msg_asunto", "msg_cuerpo"):
                         ss.pop(k, None)
-                    ss["resultado_msg"] = ("ok", info_smtp)
+                    ss["resultado_msg"] = ("ok", res_mail["mensaje"], res_mail["gmail_url"])
                 else:
-                    ss["resultado_msg"] = ("error", info_smtp)
+                    ss["resultado_msg"] = ("error", res_mail["mensaje"], res_mail["gmail_url"])
             st.rerun()
 
         rm = ss.get("resultado_msg")
         if rm:
-            banner("Contacto", rm[1], "ok" if rm[0] == "ok" else "error")
+            tipo_rm, txt_rm, link_gmail = rm[0], rm[1], (rm[2] if len(rm) > 2 else None)
+            banner("Contacto", txt_rm, "ok" if tipo_rm == "ok" else "error")
+            if link_gmail:
+                st.link_button("Abrir borrador en Gmail", url=link_gmail, icon=":material/open_in_new:")
     pie_admin()
 
 
