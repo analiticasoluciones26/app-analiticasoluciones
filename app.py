@@ -26,9 +26,9 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 from supabase import Client, create_client
-
 
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIGURACIÓN  (alineada con el esquema real de Supabase y Google Sheets)
@@ -204,7 +204,7 @@ COLOR_ESTADO = {
 }
 
 NAV_ADMIN = [
-    ("dashboard", "Dashboard", ":material/grid_view:"),
+    ("dashboard", "Inicio", ":material/grid_view:"),
     ("registrar", "Registrar proyecto", ":material/add:"),
     ("planillas", "Cargar planillas", ":material/description:"),
     ("proyectos", "Proyectos", ":material/folder:"),
@@ -2122,7 +2122,7 @@ def lista_proyectos(df: pd.DataFrame):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Dashboard
+#  ADMINISTRACIÓN · Inicio
 # ══════════════════════════════════════════════════════════════════════
 def pg_dashboard():
     c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
@@ -2139,13 +2139,14 @@ def pg_dashboard():
         )
         url_por_defecto = "https://lookerstudio.google.com/embed/reporting/a5748245-3bf7-4125-89ee-b95a4c0b3cbf/page/p_lwphz2mz9d"
         looker_url = st.secrets.get("LOOKER_DASHBOARD_URL", url_por_defecto).strip()
-        components.iframe(
+        st.iframe(
             src=looker_url,
             height=880,
-            scrolling=False,
         )
 
     pie_admin()
+
+
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Registrar proyecto
 # ══════════════════════════════════════════════════════════════════════
@@ -3586,6 +3587,21 @@ def pg_informes():
     with b:
         st.download_button("Exportar informe", excel_informe(), icon=":material/download:", key="dl_informe",
                            file_name=f"informe_{ahora:%Y%m%d}.xlsx", use_container_width=True)
+
+    with st.container(key="panel_looker"):
+        panel_cab(
+            "Panel Ejecutivo · Looker Studio",
+            "Datos sincronizados en tiempo real con la base de datos de Analítica Soluciones.",
+        )
+        looker_url = str(st.secrets.get("LOOKER_DASHBOARD_URL", "")).strip()
+        if looker_url:
+            components.iframe(
+                src=looker_url,
+                height=750,
+                scrolling=False,
+            )
+        else:
+            st.warning("Falta configurar LOOKER_DASHBOARD_URL en .streamlit/secrets.toml")
 
     md(
         f'<div style="display:flex;justify-content:space-between;align-items:center">'
