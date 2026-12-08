@@ -3876,24 +3876,9 @@ def enviar_mensaje_contacto(
     asunto_txt: str,
     mensaje_txt: str,
 ) -> tuple[bool, str, str | None]:
-    """Envía por Google Apps Script (sin bloqueos), con respaldo SMTP, BD y mailto:."""
-    guardado_bd = False
-    try:
-        sb().table("mensaje_contacto").insert({
-            "id_cliente": id_cliente,
-            "id_proyecto": id_proyecto,
-            "asunto": asunto_txt,
-            "mensaje": mensaje_txt,
-            "estado_envio": "Pendiente",
-        }).execute()
-        invalidar()
-        guardado_bd = True
-    except Exception:  # noqa: BLE001
-        guardado_bd = False
-
+    """Envía el correo vía Resend API (gratis) y guarda el registro en Supabase."""
     destino = (
         str(st.secrets.get("ADMIN_EMAIL", "")).strip()
-        or str(st.secrets.get("SMTP_USER", "")).strip()
         or CORREO_CONTACTO_DEFAULT
     )
     asunto_completo = f"Contacto de {nombre_remitente} · {asunto_txt}" + (f" ({proy_nom})" if proy_nom else "")
@@ -3902,67 +3887,62 @@ def enviar_mensaje_contacto(
         f"Proyecto: {proy_nom or 'General'}\n\n"
         f"{mensaje_txt}"
     )
-    mailto_url = (
-        f"mailto:{urllib.parse.quote(destino)}"
-        f"?subject={urllib.parse.quote(asunto_completo)}"
-        f"&body={urllib.parse.quote(cuerpo_plano)}"
-    )
 
-    gas_url = str(
-        st.secrets.get("CONTACTO_APPS_SCRIPT_URL")
-        or st.secrets.get("GOOGLE_APPS_SCRIPT_WEBHOOK_URL")
-        or ""
+    enviado_correo = False
+    error_correo = ""
+
+    api_key = str(st.secrets.get("RESEND_API_KEY", "")).strip()
+    remitente_from = str(
+        st.secrets.get("RESEND_FROM", "") or "Portal Contacto <onboarding@resend.dev>"
     ).strip()
-    if gas_url:
+
+    if not api_key:
+        error_correo = "Falta configurar RESEND_API_KEY en secrets.toml."
+    else:
         try:
             payload = json.dumps({
-                "accion": "enviar_correo",
-                "to": destino,
+                "from": remitente_from,
+                "to": [destino],
                 "reply_to": correo_remitente,
-                "nombre": nombre_remitente,
-                "correo": correo_remitente,
-                "proyecto": proy_nom or "General",
-                "asunto": asunto_completo,
-                "mensaje": cuerpo_plano,
+                "subject": asunto_completo,
+                "text": cuerpo_plano,
             }).encode("utf-8")
+
             req = urllib.request.Request(
-                gas_url,
+                "https://api.resend.com/emails",
                 data=payload,
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if 200 <= resp.status < 300:
-                    return True, "Mensaje enviado correctamente a tu correo.", mailto_url
-        except Exception:  # noqa: BLE001
-            pass
+                    enviado_correo = True
+        except urllib.error.HTTPError as e:
+            cuerpo_err = e.read().decode("utf-8", errors="ignore")
+            error_correo = f"Resend ({e.code}): {cuerpo_err or e.reason}"
+        except Exception as e:  # noqa: BLE001
+            error_correo = str(e)
 
-    smtp_user = str(st.secrets.get("SMTP_USER", "")).strip()
-    smtp_pass = str(st.secrets.get("SMTP_PASS", "")).strip().replace(" ", "")
-    smtp_host = str(st.secrets.get("SMTP_HOST", "smtp.gmail.com")).strip() or "smtp.gmail.com"
-    smtp_port = entero(st.secrets.get("SMTP_PORT")) or 587
+    try:
+        sb().table("mensaje_contacto").insert({
+            "id_cliente": id_cliente,
+            "id_proyecto": id_proyecto,
+            "asunto": asunto_txt,
+            "mensaje": mensaje_txt,
+            "estado_envio": "Enviado" if enviado_correo else "Guardado",
+        }).execute()
+        invalidar()
+    except Exception:  # noqa: BLE001
+        pass
 
-    if smtp_user and smtp_pass:
-        msg = EmailMessage()
-        msg["Subject"] = asunto_completo
-        msg["From"] = smtp_user
-        msg["To"] = destino
-        msg["Reply-To"] = correo_remitente
-        msg.set_content(cuerpo_plano)
-        try:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=12) as srv:
-                srv.ehlo()
-                srv.starttls()
-                srv.ehlo()
-                srv.login(smtp_user, smtp_pass)
-                srv.send_message(msg)
-            return True, "Mensaje enviado correctamente por correo.", mailto_url
-        except Exception:  # noqa: BLE001
-            pass
-
-    if guardado_bd:
-        return True, "Mensaje guardado en el sistema. También puedes enviarlo directo desde tu correo.", mailto_url
-    return True, "Mensaje listo para enviarse desde tu aplicación de correo.", mailto_url
+    if enviado_correo:
+        return True, f"Correo enviado correctamente a {destino}.", None
+    if error_correo:
+        return False, f"El mensaje quedó guardado, pero no se pudo despachar el correo: {error_correo}", None
+    return True, "Mensaje guardado en el sistema.", None
 
 def pg_cliente_inicio():
     u = cabecera_cliente()
