@@ -25,6 +25,7 @@ import pandas as pd
 import streamlit as st
 from PIL import Image
 from supabase import Client, create_client
+import streamlit.components.v1 as components
 
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIGURACIÓN  (alineada con el esquema real de Supabase)
@@ -2014,76 +2015,29 @@ def lista_proyectos(df: pd.DataFrame):
 #  ADMINISTRACIÓN · Dashboard
 # ══════════════════════════════════════════════════════════════════════
 def pg_dashboard():
-    p = proyectos_df()
     c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
     with c1:
-        encabezado("Dashboard", "Resumen general de tus proyectos, clientes y presupuesto.")
+        encabezado("Dashboard", "Panel ejecutivo de proyectos, clientes, finanzas y capacidad operativa.")
     with c2:
         st.button("Registrar proyecto", icon=":material/add:", type="primary",
                   use_container_width=True, on_click=ir, args=("registrar",))
 
-    n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
-    avance_prom = float(p["avance"].mean()) if len(p) else 0.0
-    md(
-        '<div class="kpis">'
-        + kpi("Total de proyectos", str(len(p)), f"Avance promedio: {avance_prom:.0f} %", True)
-        + kpi("En curso", str(n[ESTADO_EN_CURSO]), "Proyectos con trabajo activo")
-        + kpi("Terminados", str(n[ESTADO_TERMINADO]), "Proyectos entregados")
-        + kpi("Por iniciar", str(n[ESTADO_POR_INICIAR]), "Esperan su fecha de inicio")
-        + "</div>"
-    )
-
-    con_hito = p[p["presupuesto_reconocido"] > 0]
-    total_reconocido = float(p["presupuesto_reconocido"].sum())
-    total_base_cartera = float(p["presupuesto_n"].sum())
-
-    with st.container(key="panel_ganancias"):
+    with st.container(key="panel_looker"):
         panel_cab(
-            "Presupuesto reconocido por etapas",
-            "50 % al llegar a Prueba 15 días y 100 % al llegar a Despliegue.",
+            "Panel Ejecutivo · Looker Studio",
+            "Datos sincronizados en tiempo real con la base de datos de Analítica Soluciones.",
         )
-        md(
-            f'<div style="text-align:center">'
-            f'<div class="grande">{clp(total_reconocido)}</div>'
-            f'<div class="ctx" style="margin-top:6px">Reconocido en {len(con_hito)} proyecto(s) · '
-            f'Presupuesto base total: {clp(total_base_cartera)}</div>'
-            f'</div>'
-        )
-        por_cli = {
-            t: float(p.loc[p["tipo_cli"] == t, "presupuesto_reconocido"].sum())
-            for t in ("Empresa", "Particular", "Personal")
-        }
-        md('<div class="tres">' + "".join(
-            f'<div class="mini"><div class="l">{t}</div><div class="v">{clp(v)}</div></div>'
-            for t, v in por_cli.items()
-        ) + "</div>")
-        tipos = (
-            con_hito.groupby(con_hito["tipo_proyecto"].fillna("Sin tipo"))["presupuesto_reconocido"]
-            .sum()
-            .sort_values(ascending=False)
-            if not con_hito.empty else pd.Series(dtype=float)
-        )
-        md(
-            barras(
-                "Presupuesto reconocido por tipo de proyecto",
-                [(k, float(v), C_EN_CURSO) for k, v in tipos.items()],
-                total_reconocido,
+        looker_url = st.secrets.get("LOOKER_DASHBOARD_URL", "").strip()
+        if looker_url:
+            components.iframe(
+                src=looker_url,
+                height=750,
+                scrolling=False,
             )
-            if len(tipos)
-            else '<div class="ctx" style="text-align:center">Aún no hay proyectos en Prueba 15 días o Despliegue con presupuesto.</div>'
-        )
-        md('<div class="nota-pie">Se reconoce 50 % en Prueba 15 días y el 50 % restante en Despliegue.</div>')
+        else:
+            st.warning("Falta configurar LOOKER_DASHBOARD_URL en .streamlit/secrets.toml")
 
-    with st.container(key="panel_lista"):
-        panel_cab("Todos los proyectos", "Filtra el listado según el estado de cada proyecto.")
-        opciones = ["Todos", ESTADO_EN_CURSO, ESTADO_TERMINADO, ESTADO_POR_INICIAR]
-        etiquetas = {"Todos": f"Todos ({len(p)})"} | {e: f"{ETIQUETA_ESTADO[e]} ({n[e]})" for e in ESTADOS_FORM}
-        sel = tabs("dash_tab", opciones, etiquetas)
-        vista = p if sel == "Todos" else p[p["estado"] == sel]
-        lista_proyectos(vista.sort_values("fecha_inicio", ascending=False, na_position="last"))
     pie_admin()
-
-
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Registrar proyecto
 # ══════════════════════════════════════════════════════════════════════
