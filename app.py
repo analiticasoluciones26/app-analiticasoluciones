@@ -26,9 +26,9 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 from supabase import Client, create_client
-import streamlit.components.v1 as components
 
 # ══════════════════════════════════════════════════════════════════════
 #  CONFIGURACIÓN  (alineada con el esquema real de Supabase y Google Sheets)
@@ -204,7 +204,7 @@ COLOR_ESTADO = {
 }
 
 NAV_ADMIN = [
-    ("dashboard", "Dashboard", ":material/grid_view:"),
+    ("dashboard", "Inicio", ":material/grid_view:"),
     ("registrar", "Registrar proyecto", ":material/add:"),
     ("planillas", "Cargar planillas", ":material/description:"),
     ("proyectos", "Proyectos", ":material/folder:"),
@@ -2122,13 +2122,13 @@ def lista_proyectos(df: pd.DataFrame):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Dashboard
+#  ADMINISTRACIÓN · Inicio
 # ══════════════════════════════════════════════════════════════════════
 def pg_dashboard():
     p = proyectos_df()
     c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
     with c1:
-        encabezado("Dashboard", "Panel ejecutivo de proyectos, clientes, finanzas y capacidad operativa.")
+        encabezado("Inicio", "Panel ejecutivo de proyectos, clientes, finanzas y capacidad operativa.")
     with c2:
         st.button("Registrar proyecto", icon=":material/add:", type="primary",
                   use_container_width=True, on_click=ir, args=("registrar",))
@@ -2144,22 +2144,25 @@ def pg_dashboard():
         + "</div>"
     )
 
-    with st.container(key="panel_looker"):
+    con_hito = p[p["presupuesto_reconocido"] > 0]
+    total_reconocido = float(p["presupuesto_reconocido"].sum())
+    total_base_cartera = float(p["presupuesto_n"].sum())
+
+    with st.container(key="panel_ganancias"):
         panel_cab(
-            "Panel Ejecutivo · Looker Studio",
-            "Datos sincronizados en tiempo real con la base de datos de Analítica Soluciones.",
+            "Ganancias de la empresa",
+            "Monto reconocido según etapas completadas: 50 % desde Prueba 15 días y 100 % en Despliegue o proyecto Terminado.",
         )
-        looker_url = st.secrets.get("LOOKER_DASHBOARD_URL", "").strip()
-        if looker_url:
-            components.iframe(
-                src=looker_url,
-                height=750,
-                scrolling=False,
-            )
-        else:
-            st.warning("Falta configurar LOOKER_DASHBOARD_URL en .streamlit/secrets.toml")
+        md(f'<div class="grande">{clp(total_reconocido)}</div>')
+        md(
+            f'<div class="nota-pie">{len(con_hito)} proyecto(s) con reconocimiento activo '
+            f'(50 % en Prueba 15 días / 100 % en Despliegue o Terminado) · '
+            f'Presupuesto base total de cartera: {clp(total_base_cartera)}.</div>'
+        )
 
     pie_admin()
+
+
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Registrar proyecto
 # ══════════════════════════════════════════════════════════════════════
@@ -3600,6 +3603,21 @@ def pg_informes():
     with b:
         st.download_button("Exportar informe", excel_informe(), icon=":material/download:", key="dl_informe",
                            file_name=f"informe_{ahora:%Y%m%d}.xlsx", use_container_width=True)
+
+    with st.container(key="panel_looker"):
+        panel_cab(
+            "Panel Ejecutivo · Looker Studio",
+            "Datos sincronizados en tiempo real con la base de datos de Analítica Soluciones.",
+        )
+        looker_url = str(st.secrets.get("LOOKER_DASHBOARD_URL", "")).strip()
+        if looker_url:
+            components.iframe(
+                src=looker_url,
+                height=750,
+                scrolling=False,
+            )
+        else:
+            st.warning("Falta configurar LOOKER_DASHBOARD_URL en .streamlit/secrets.toml")
 
     md(
         f'<div style="display:flex;justify-content:space-between;align-items:center">'
