@@ -3914,6 +3914,8 @@ def enviar_mensaje_contacto(
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
+                    "User-Agent": "AnaliticaSolucionesPortal/1.0",
+                    "Accept": "application/json",
                 },
                 method="POST",
             )
@@ -3943,7 +3945,7 @@ def enviar_mensaje_contacto(
     if error_correo:
         return False, f"El mensaje quedó guardado, pero no se pudo despachar el correo: {error_correo}", None
     return True, "Mensaje guardado en el sistema.", None
-
+    
 def pg_cliente_inicio():
     u = cabecera_cliente()
     p, pe, etapas_id = datos_cliente()
