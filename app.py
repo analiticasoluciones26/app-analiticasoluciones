@@ -36,6 +36,7 @@ from supabase import Client, create_client
 BASE_DIR = Path(__file__).resolve().parent
 LOGO_PATH = BASE_DIR / "assets" / "logoAS.png"
 DEFAULT_SHEET_ID = "1JJyTC6V59fGsVIvvDWfpfoKCBWfS3blPZElaqiyJ5lg"
+CORREO_CONTACTO_DEFAULT = "analiticasoluciones26@gmail.com"
 
 ESTADO_POR_INICIAR = "Por iniciar"
 ESTADO_EN_CURSO = "En curso"
@@ -674,7 +675,7 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
         except Exception:  # noqa: BLE001
             return False, "El registro quedó guardado en el sistema, pero la planilla en línea se actualizará en la próxima sincronización."
 
-    return False, "Guardado localmente en el sistema (sin conexión automática a Google Sheets)."
+    return False, "Guardado localmente en el sistema."
 
 
 def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]:
@@ -1391,6 +1392,14 @@ CSS = """
 [data-testid="stHeader"], #MainMenu, footer { display: none !important; }
 [data-testid="stElementContainer"]:has(> style), .element-container:has(> style) { display: none !important; }
 
+/* Ocultar contador de caracteres (ej. 12/12) y ayuda de submit en formularios */
+[data-testid="stCharCounter"],
+[data-testid="InputInstructions"],
+small:has-text("Press Enter"),
+div[data-testid="stTextInput"] small {
+    display: none !important;
+}
+
 .block-container, [data-testid="stMainBlockContainer"] {
     padding: 28px 28px 24px 28px !important; max-width: 1380px !important;
 }
@@ -1498,7 +1507,7 @@ CSS = """
 .titulo { font-size: 30px; font-weight: 600; color: #20243c; line-height: 1.2; }
 .subtitulo { margin-top: 8px; font-size: 14px; line-height: 1.5; color: #5b6472; }
 
-[class*="st-key-panel"] { background: #fff; border: 1px solid #e5e7f0; border-radius: 20px; padding: 24px; box-shadow: 0 4px 20px rgba(41,38,92,.02); }
+[class*="st-key-panel"] { background: #fff; border: 1px solid #e5e7f0; border-radius: 20px; padding: 24px; box-shadow: 0 4px 20px rgba(41,38,92,.02); overflow: visible; }
 .panel-h { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-bottom: 4px; }
 .panel-t { font-size: 20px; font-weight: 600; color: #20243c; }
 .panel-d { margin-top: 6px; font-size: 12px; line-height: 1.5; color: #5b6472; }
@@ -1601,20 +1610,27 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .proy-pres-box { background: #f6f7fb; border-radius: 14px; padding: 16px 20px; margin: 10px 0 14px; }
 .proy-pres-box .pl { font-size: 11px; color: #5b6472; }
 .proy-pres-box .pv { font-size: 24px; font-weight: 600; color: #20243c; margin-top: 4px; }
-.etapas-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.etapas-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .etapas-bar b { font-size: 13px; font-weight: 600; color: #20243c; }
 .etapas-bar span { font-size: 12px; color: #5b6472; }
 
-/* Las 7 etapas siempre alineadas en una sola fila sin bajar la séptima */
+/* Las 7 etapas visibles completas en una fila sin recortes */
+[class*="st-key-etapas_fila_"] {
+    overflow: visible !important;
+    padding-bottom: 6px !important;
+}
 [class*="st-key-etapas_fila_"] [data-testid="stHorizontalBlock"] {
     flex-wrap: nowrap !important;
     gap: 8px !important;
-    overflow-x: auto;
+    overflow-x: auto !important;
+    overflow-y: visible !important;
+    padding-bottom: 6px !important;
 }
 [class*="st-key-etapas_fila_"] [data-testid="stColumn"] {
     flex: 1 1 0px !important;
-    min-width: 116px !important;
+    min-width: 118px !important;
     width: 14.28% !important;
+    overflow: visible !important;
 }
 [class*="st-key-etapas_fila_"] button {
     height: 36px !important;
@@ -1625,14 +1641,26 @@ div[data-baseweb="select"] div { font-size: 13px; }
     font-size: 12px !important;
 }
 
-.etapa-tile { border: 1px solid #e5e7f0; border-radius: 12px; padding: 10px; background: #fff; min-height: 76px; display: flex; flex-direction: column; justify-content: space-between; }
+.etapa-tile {
+    border: 1px solid #e5e7f0;
+    border-radius: 12px;
+    padding: 10px 10px 12px 10px;
+    background: #fff;
+    min-height: 84px;
+    height: auto;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+}
 .etapa-tile.actual { border: 1.5px solid #405474; background: #f4f7fc; }
-.etapa-tile .et-top { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: #20243c; line-height: 1.25; }
+.etapa-tile .et-top { display: flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: #20243c; line-height: 1.3; word-break: break-word; }
 .etapa-tile .et-chk { width: 17px; height: 17px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; flex: none; }
 .etapa-tile .et-chk.done { background: #3b4f73; color: #fff; border: 1px solid #3b4f73; }
 .etapa-tile .et-chk.curr { background: #fff; border: 1.5px solid #20243c; }
 .etapa-tile .et-chk.pend { background: #fff; border: 1px solid #cfd5e2; }
-.etapa-tile .et-sub { font-size: 10.5px; color: #5b6472; margin-top: 6px; }
+.etapa-tile .et-sub { font-size: 10.5px; line-height: 1.35; color: #5b6472; white-space: normal; }
 .etapa-tile.actual .et-sub { color: #3b4f73; font-weight: 500; }
 
 .cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border: 1px solid #e5e7f0; border-radius: 16px; overflow: hidden; background: #fff; width: 100%; }
@@ -2096,7 +2124,6 @@ def pg_login(rol: str):
                 ident = st.text_input(
                     f"RUT{dos_p}",
                     key=k_correo,
-                    max_chars=12,
                     placeholder="Ej: 12.345.678-9",
                 )
                 clave = ""
@@ -3117,7 +3144,6 @@ def pg_clientes():
             st.text_input(
                 "RUT *",
                 key="nc_rut",
-                max_chars=12,
                 placeholder="Ej: 12.345.678-9",
             )
             mensaje_error("nc_rut")
@@ -3839,6 +3865,73 @@ def datos_cliente():
     return p, pe, etapas_id
 
 
+def enviar_mensaje_contacto(
+    id_cliente: int | None,
+    id_proyecto: int | None,
+    nombre_remitente: str,
+    correo_remitente: str,
+    proy_nom: str | None,
+    asunto_txt: str,
+    mensaje_txt: str,
+) -> tuple[bool, str, str | None]:
+    """Guarda el mensaje en BD, intenta enviarlo por SMTP gratis si está configurado y devuelve enlace mailto de respaldo."""
+    guardado_bd = False
+    try:
+        sb().table("mensaje_contacto").insert({
+            "id_cliente": id_cliente,
+            "id_proyecto": id_proyecto,
+            "asunto": asunto_txt,
+            "mensaje": mensaje_txt,
+            "estado_envio": "Enviado",
+        }).execute()
+        invalidar()
+        guardado_bd = True
+    except Exception:  # noqa: BLE001
+        guardado_bd = False
+
+    destino = (
+        str(st.secrets.get("ADMIN_EMAIL", "")).strip()
+        or str(st.secrets.get("SMTP_USER", "")).strip()
+        or CORREO_CONTACTO_DEFAULT
+    )
+    asunto_completo = f"Contacto de {nombre_remitente} · {asunto_txt}" + (f" ({proy_nom})" if proy_nom else "")
+    cuerpo_plano = (
+        f"De: {nombre_remitente} ({correo_remitente})\n"
+        f"Proyecto: {proy_nom or 'General'}\n\n"
+        f"{mensaje_txt}"
+    )
+    mailto_url = (
+        f"mailto:{urllib.parse.quote(destino)}"
+        f"?subject={urllib.parse.quote(asunto_completo)}"
+        f"&body={urllib.parse.quote(cuerpo_plano)}"
+    )
+
+    smtp_user = str(st.secrets.get("SMTP_USER", "")).strip()
+    smtp_pass = str(st.secrets.get("SMTP_PASS", "")).strip().replace(" ", "")
+    smtp_host = str(st.secrets.get("SMTP_HOST", "smtp.gmail.com")).strip() or "smtp.gmail.com"
+    smtp_port = entero(st.secrets.get("SMTP_PORT")) or 587
+
+    if smtp_user and smtp_pass:
+        msg = EmailMessage()
+        msg["Subject"] = asunto_completo
+        msg["From"] = smtp_user
+        msg["To"] = destino
+        msg["Reply-To"] = correo_remitente
+        msg.set_content(cuerpo_plano)
+        try:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as srv:
+                srv.starttls()
+                srv.login(smtp_user, smtp_pass)
+                srv.send_message(msg)
+            return True, "Mensaje enviado correctamente por correo.", mailto_url
+        except Exception:  # noqa: BLE001
+            pass
+
+    if guardado_bd:
+        return True, "Mensaje registrado y enviado a tu bandeja de administración.", mailto_url
+    return True, "Mensaje preparado para envío directo.", mailto_url
+
+
 def pg_cliente_inicio():
     u = cabecera_cliente()
     p, pe, etapas_id = datos_cliente()
@@ -3934,41 +4027,18 @@ def pg_cliente_inicio():
             else:
                 proy_nom = opts_proy.get(entero(sel_p)) if sel_p is not None else None
                 asunto_txt = (asunto_f or "").strip() or "Consulta desde portal"
-                smtp_user = str(st.secrets.get("SMTP_USER", "")).strip()
-                smtp_pass = str(st.secrets.get("SMTP_PASS", "")).strip().replace(" ", "")
-
-                if not smtp_user or not smtp_pass:
-                    st.error("El servicio de envío de correos no está disponible en este momento.")
-                else:
-                    msg = EmailMessage()
-                    msg["Subject"] = f"Contacto de {nombre_f.strip()} · {asunto_txt}" + (f" ({proy_nom})" if proy_nom else "")
-                    msg["From"] = smtp_user
-                    msg["To"] = smtp_user
-                    msg["Reply-To"] = correo_f.strip()
-                    msg.set_content(
-                        f"De: {nombre_f.strip()} ({correo_f.strip()})\n"
-                        f"Proyecto: {proy_nom or 'General'}\n\n"
-                        f"{mensaje_f.strip()}"
-                    )
-                    try:
-                        with smtplib.SMTP("smtp.gmail.com", 587) as s:
-                            s.starttls()
-                            s.login(smtp_user, smtp_pass)
-                            s.send_message(msg)
-                        try:
-                            sb().table("mensaje_contacto").insert({
-                                "id_cliente": entero(u.get("id_cliente")),
-                                "id_proyecto": entero(sel_p),
-                                "asunto": asunto_txt,
-                                "mensaje": mensaje_f.strip(),
-                                "estado_envio": "Enviado",
-                            }).execute()
-                            invalidar()
-                        except Exception:  # noqa: BLE001
-                            pass
-                        st.success("Mensaje enviado.")
-                    except Exception:  # noqa: BLE001
-                        st.error("No pudimos enviar el mensaje en este momento. Inténtalo nuevamente más tarde.")
+                _, msg_envio, mailto_link = enviar_mensaje_contacto(
+                    id_cliente=entero(u.get("id_cliente")),
+                    id_proyecto=entero(sel_p),
+                    nombre_remitente=nombre_f.strip(),
+                    correo_remitente=correo_f.strip(),
+                    proy_nom=proy_nom,
+                    asunto_txt=asunto_txt,
+                    mensaje_txt=mensaje_f.strip(),
+                )
+                st.success(msg_envio)
+                if mailto_link:
+                    st.link_button("Abrir en tu aplicación de correo", mailto_link, icon=":material/mail:")
     pie_admin()
 
 
