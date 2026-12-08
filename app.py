@@ -3931,6 +3931,102 @@ def enviar_mensaje_contacto(
         return True, "Mensaje registrado y enviado a tu bandeja de administración.", mailto_url
     return True, "Mensaje preparado para envío directo.", mailto_url
 
+def enviar_mensaje_contacto(
+    id_cliente: int | None,
+    id_proyecto: int | None,
+    nombre_remitente: str,
+    correo_remitente: str,
+    proy_nom: str | None,
+    asunto_txt: str,
+    mensaje_txt: str,
+) -> tuple[bool, str, str | None]:
+    """Envía por Google Apps Script (sin bloqueos), con respaldo SMTP, BD y mailto:."""
+    guardado_bd = False
+    try:
+        sb().table("mensaje_contacto").insert({
+            "id_cliente": id_cliente,
+            "id_proyecto": id_proyecto,
+            "asunto": asunto_txt,
+            "mensaje": mensaje_txt,
+            "estado_envio": "Pendiente",
+        }).execute()
+        invalidar()
+        guardado_bd = True
+    except Exception:  # noqa: BLE001
+        guardado_bd = False
+
+    destino = (
+        str(st.secrets.get("ADMIN_EMAIL", "")).strip()
+        or str(st.secrets.get("SMTP_USER", "")).strip()
+        or CORREO_CONTACTO_DEFAULT
+    )
+    asunto_completo = f"Contacto de {nombre_remitente} · {asunto_txt}" + (f" ({proy_nom})" if proy_nom else "")
+    cuerpo_plano = (
+        f"De: {nombre_remitente} ({correo_remitente})\n"
+        f"Proyecto: {proy_nom or 'General'}\n\n"
+        f"{mensaje_txt}"
+    )
+    mailto_url = (
+        f"mailto:{urllib.parse.quote(destino)}"
+        f"?subject={urllib.parse.quote(asunto_completo)}"
+        f"&body={urllib.parse.quote(cuerpo_plano)}"
+    )
+
+    gas_url = str(
+        st.secrets.get("CONTACTO_APPS_SCRIPT_URL")
+        or st.secrets.get("GOOGLE_APPS_SCRIPT_WEBHOOK_URL")
+        or ""
+    ).strip()
+    if gas_url:
+        try:
+            payload = json.dumps({
+                "accion": "enviar_correo",
+                "to": destino,
+                "reply_to": correo_remitente,
+                "nombre": nombre_remitente,
+                "correo": correo_remitente,
+                "proyecto": proy_nom or "General",
+                "asunto": asunto_completo,
+                "mensaje": cuerpo_plano,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                gas_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "Mensaje enviado correctamente a tu correo.", mailto_url
+        except Exception:  # noqa: BLE001
+            pass
+
+    smtp_user = str(st.secrets.get("SMTP_USER", "")).strip()
+    smtp_pass = str(st.secrets.get("SMTP_PASS", "")).strip().replace(" ", "")
+    smtp_host = str(st.secrets.get("SMTP_HOST", "smtp.gmail.com")).strip() or "smtp.gmail.com"
+    smtp_port = entero(st.secrets.get("SMTP_PORT")) or 587
+
+    if smtp_user and smtp_pass:
+        msg = EmailMessage()
+        msg["Subject"] = asunto_completo
+        msg["From"] = smtp_user
+        msg["To"] = destino
+        msg["Reply-To"] = correo_remitente
+        msg.set_content(cuerpo_plano)
+        try:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=12) as srv:
+                srv.ehlo()
+                srv.starttls()
+                srv.ehlo()
+                srv.login(smtp_user, smtp_pass)
+                srv.send_message(msg)
+            return True, "Mensaje enviado correctamente por correo.", mailto_url
+        except Exception:  # noqa: BLE001
+            pass
+
+    if guardado_bd:
+        return True, "Mensaje guardado en el sistema. También puedes enviarlo directo desde tu correo.", mailto_url
+    return True, "Mensaje listo para enviarse desde tu aplicación de correo.", mailto_url
 
 def pg_cliente_inicio():
     u = cabecera_cliente()
