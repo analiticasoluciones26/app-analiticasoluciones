@@ -3865,71 +3865,7 @@ def datos_cliente():
     return p, pe, etapas_id
 
 
-def enviar_mensaje_contacto(
-    id_cliente: int | None,
-    id_proyecto: int | None,
-    nombre_remitente: str,
-    correo_remitente: str,
-    proy_nom: str | None,
-    asunto_txt: str,
-    mensaje_txt: str,
-) -> tuple[bool, str, str | None]:
-    """Guarda el mensaje en BD, intenta enviarlo por SMTP gratis si está configurado y devuelve enlace mailto de respaldo."""
-    guardado_bd = False
-    try:
-        sb().table("mensaje_contacto").insert({
-            "id_cliente": id_cliente,
-            "id_proyecto": id_proyecto,
-            "asunto": asunto_txt,
-            "mensaje": mensaje_txt,
-            "estado_envio": "Enviado",
-        }).execute()
-        invalidar()
-        guardado_bd = True
-    except Exception:  # noqa: BLE001
-        guardado_bd = False
 
-    destino = (
-        str(st.secrets.get("ADMIN_EMAIL", "")).strip()
-        or str(st.secrets.get("SMTP_USER", "")).strip()
-        or CORREO_CONTACTO_DEFAULT
-    )
-    asunto_completo = f"Contacto de {nombre_remitente} · {asunto_txt}" + (f" ({proy_nom})" if proy_nom else "")
-    cuerpo_plano = (
-        f"De: {nombre_remitente} ({correo_remitente})\n"
-        f"Proyecto: {proy_nom or 'General'}\n\n"
-        f"{mensaje_txt}"
-    )
-    mailto_url = (
-        f"mailto:{urllib.parse.quote(destino)}"
-        f"?subject={urllib.parse.quote(asunto_completo)}"
-        f"&body={urllib.parse.quote(cuerpo_plano)}"
-    )
-
-    smtp_user = str(st.secrets.get("SMTP_USER", "")).strip()
-    smtp_pass = str(st.secrets.get("SMTP_PASS", "")).strip().replace(" ", "")
-    smtp_host = str(st.secrets.get("SMTP_HOST", "smtp.gmail.com")).strip() or "smtp.gmail.com"
-    smtp_port = entero(st.secrets.get("SMTP_PORT")) or 587
-
-    if smtp_user and smtp_pass:
-        msg = EmailMessage()
-        msg["Subject"] = asunto_completo
-        msg["From"] = smtp_user
-        msg["To"] = destino
-        msg["Reply-To"] = correo_remitente
-        msg.set_content(cuerpo_plano)
-        try:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=10) as srv:
-                srv.starttls()
-                srv.login(smtp_user, smtp_pass)
-                srv.send_message(msg)
-            return True, "Mensaje enviado correctamente por correo.", mailto_url
-        except Exception:  # noqa: BLE001
-            pass
-
-    if guardado_bd:
-        return True, "Mensaje registrado y enviado a tu bandeja de administración.", mailto_url
-    return True, "Mensaje preparado para envío directo.", mailto_url
 
 def enviar_mensaje_contacto(
     id_cliente: int | None,
