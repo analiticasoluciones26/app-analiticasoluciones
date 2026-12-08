@@ -2125,6 +2125,7 @@ def lista_proyectos(df: pd.DataFrame):
 #  ADMINISTRACIÓN · Dashboard
 # ══════════════════════════════════════════════════════════════════════
 def pg_dashboard():
+    p = proyectos_df()
     c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
     with c1:
         encabezado("Dashboard", "Panel ejecutivo de proyectos, clientes, finanzas y capacidad operativa.")
@@ -2132,7 +2133,6 @@ def pg_dashboard():
         st.button("Registrar proyecto", icon=":material/add:", type="primary",
                   use_container_width=True, on_click=ir, args=("registrar",))
 
-<<<<<<< HEAD
     n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
     avance_prom = float(p["avance"].mean()) if len(p) else 0.0
     md(
@@ -2144,14 +2144,7 @@ def pg_dashboard():
         + "</div>"
     )
 
-    con_hito = p[p["presupuesto_reconocido"] > 0]
-    total_reconocido = float(p["presupuesto_reconocido"].sum())
-    total_base_cartera = float(p["presupuesto_n"].sum())
-
-    with st.container(key="panel_ganancias"):
-=======
     with st.container(key="panel_looker"):
->>>>>>> 561a9b80eafbb9ef9107d2cad2844c588b1a562b
         panel_cab(
             "Panel Ejecutivo · Looker Studio",
             "Datos sincronizados en tiempo real con la base de datos de Analítica Soluciones.",
