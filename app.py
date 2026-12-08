@@ -16,6 +16,7 @@ import calendar
 import html as _html
 import io
 import json
+import math
 import re
 import smtplib
 import urllib.parse
@@ -69,6 +70,15 @@ TIPOS_PROYECTO = [
 PRIORIDADES = ["Baja", "Media", "Alta"]
 ESCALA_1_5 = [1, 2, 3, 4, 5]
 TIPOS_BLOQUEO = ["Personal", "Vacaciones", "Ocupado"]
+
+HORAS_BASE_POR_TIPO: dict[str, float] = {
+    "aplicación web": 24.0,
+    "continuidad": 18.0,
+    "análisis de datos": 16.0,
+    "automatización": 16.0,
+    "consultoría": 12.0,
+    "otro": 14.0,
+}
 
 COMUNAS_POR_REGION: dict[str, list[str]] = {
     "Arica y Parinacota": ["Arica", "Camarones", "General Lagos", "Putre"],
@@ -692,7 +702,7 @@ def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  AGENDA · reparto de horas de trabajo por proyecto (prioridad y urgencia)
+#  AGENDA · bloques coherentes según prioridad, urgencia y fecha de entrega
 # ══════════════════════════════════════════════════════════════════════
 DURACION_SESION_MIN = 120
 SESIONES_MAX_SEMANA = 7
@@ -753,22 +763,92 @@ def _hora_sql(m: int) -> str:
     return f"{m // 60:02d}:{m % 60:02d}:00"
 
 
-def peso_prioridad_urgencia(p: dict) -> int:
+def calcular_puntaje_prioridad_proyecto(p: dict, fecha_ref: date | None = None) -> float:
+    """Combina prioridad, urgencia, criterios y proximidad a la fecha de entrega."""
+    hoy = fecha_ref or hoy_agenda()
     prio_map = {"baja": 1, "media": 2, "alta": 3}
     prio_val = prio_map.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 2)
-    urg_raw = entero(p.get("urgencia"))
-    urg_val = min(max(urg_raw if urg_raw is not None else 3, 1), 5)
-    return prio_val * 10 + urg_val * 2
+    urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
+    freq_val = min(max(entero(p.get("frecuencia")) or 3, 1), 5)
+    imp_val = min(max(entero(p.get("impacto")) or 3, 1), 5)
+
+    f_fin = _fecha_ag(p.get("fecha_termino_estimada"))
+    bono_plazo = 0.0
+    if f_fin is not None:
+        dias_restantes = max(0, (f_fin - hoy).days)
+        if dias_restantes <= 7:
+            bono_plazo = 12.0
+        elif dias_restantes <= 14:
+            bono_plazo = 8.0
+        elif dias_restantes <= 30:
+            bono_plazo = 4.0
+        else:
+            bono_plazo = 1.5 / (1.0 + dias_restantes / 30.0)
+
+    return round((prio_val * 10.0) + (urg_val * 3.0) + (freq_val * 1.5) + imp_val + bono_plazo, 2)
 
 
-def sesiones_semanales_proyecto(p: dict) -> int:
+def peso_prioridad_urgencia(p: dict) -> int:
+    return int(round(calcular_puntaje_prioridad_proyecto(p)))
+
+
+def estimar_horas_requeridas_proyecto(p: dict) -> float:
+    """Estima las horas totales de trabajo coherentes para completar el proyecto."""
+    tipo_txt = (limpio(p.get("tipo_proyecto")) or "otro").strip().lower()
+    base = HORAS_BASE_POR_TIPO.get(tipo_txt, 14.0)
+
+    prio_map = {"baja": 1, "media": 2, "alta": 3}
+    prio_val = prio_map.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 2)
+    urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
+    freq_val = min(max(entero(p.get("frecuencia")) or 3, 1), 5)
+    imp_val = min(max(entero(p.get("impacto")) or 3, 1), 5)
+
+    factor = 0.72 + (prio_val * 0.12) + (urg_val * 0.06) + (imp_val * 0.05) + (freq_val * 0.04)
+    horas_estimadas = round(base * factor, 1)
+    return max(4.0, min(120.0, horas_estimadas))
+
+
+def duracion_bloque_minutos_proyecto(p: dict, minutos_restantes: int) -> int:
+    """Define una duración de bloque coherente (múltiplo de 30 min) según prioridad y urgencia."""
+    if minutos_restantes <= 0:
+        return 0
+    prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
+    urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
+
+    if prio_str == "alta" or urg_val >= 4:
+        ideal = 150  # 2.5 h para proyectos de alta prioridad o urgencia
+    elif prio_str == "media" or urg_val == 3:
+        ideal = 120  # 2.0 h estándar
+    else:
+        ideal = 90   # 1.5 h para prioridad baja y menor urgencia
+
+    if minutos_restantes <= ideal:
+        return max(60, ((minutos_restantes + PASO_MIN - 1) // PASO_MIN) * PASO_MIN)
+    return ideal
+
+
+def sesiones_semanales_proyecto(p: dict, hoy: date | None = None) -> int:
+    """Calcula las sesiones semanales coherentes para alcanzar la entrega antes de fecha_termino_estimada."""
     base_freq = min(max(entero(p.get("frecuencia")) or 1, 1), SESIONES_MAX_SEMANA)
     prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
 
     bonus_prio = {"baja": 0, "media": 1, "alta": 2}.get(prio_str, 1)
     bonus_urg = 1 if urg_val >= 4 else (0 if urg_val >= 2 else -1)
-    return max(1, min(SESIONES_MAX_SEMANA, base_freq + bonus_prio + bonus_urg))
+    sesiones_sem = max(1, min(SESIONES_MAX_SEMANA, base_freq + bonus_prio + bonus_urg))
+
+    ref_hoy = hoy or hoy_agenda()
+    inicio = max(_fecha_ag(p.get("fecha_inicio")) or ref_hoy, ref_hoy)
+    fin = _fecha_ag(p.get("fecha_termino_estimada"))
+    if fin is not None and fin >= inicio:
+        semanas_disp = max(1.0, ((fin - inicio).days + 1) / 7.0)
+        horas_totales = estimar_horas_requeridas_proyecto(p)
+        dur_min = duracion_bloque_minutos_proyecto(p, int(round(horas_totales * 60)))
+        bloques_necesarios = max(1, int(math.ceil((horas_totales * 60.0) / max(60, dur_min))))
+        sesiones_por_plazo = int(math.ceil(bloques_necesarios / semanas_disp))
+        sesiones_sem = max(sesiones_sem, min(SESIONES_MAX_SEMANA, sesiones_por_plazo))
+
+    return sesiones_sem
 
 
 def _leer(tabla: str, col: str | None = None, vals=None, col_fecha: str | None = None,
@@ -865,29 +945,43 @@ def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
 
 
 def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: int = DURACION_SESION_MIN):
+    """Reparte bloques coherentes de trabajo entre inicio y fecha_termino_estimada respetando urgencia."""
     inicio = max(_fecha_ag(p.get("fecha_inicio")) or hoy, hoy)
     fin = _fecha_ag(p.get("fecha_termino_estimada"))
     if fin is None or fin < inicio:
         return [], 0
-    freq = sesiones_semanales_proyecto(p)
+
+    freq = sesiones_semanales_proyecto(p, hoy)
+    horas_objetivo = estimar_horas_requeridas_proyecto(p)
+    minutos_objetivo = int(round(horas_objetivo * 60))
     idp = entero(p.get("id_proyecto"))
+
     nuevas, esperadas = [], 0
+    minutos_asignados = 0
     semana = inicio
-    while semana <= fin:
+
+    while semana <= fin and minutos_asignados < minutos_objetivo:
         n_dias = min(7, (fin - semana).days + 1)
         cuota = freq if n_dias == 7 else min(freq, max(1, round(freq * n_dias / 7)))
-        esperadas += cuota
-        usados: set = set()
-        for k in range(cuota):
-            arranque = (k * 7) // freq
+        bloques_restantes_meta = max(1, int(math.ceil((minutos_objetivo - minutos_asignados) / max(60, dur))))
+        cuota_efectiva = min(cuota, bloques_restantes_meta)
+        esperadas += cuota_efectiva
+
+        usados: set[date] = set()
+        for k in range(cuota_efectiva):
+            if minutos_asignados >= minutos_objetivo:
+                break
+            dur_bloque = duracion_bloque_minutos_proyecto(p, minutos_objetivo - minutos_asignados)
+            arranque = (k * 7) // max(1, cuota_efectiva)
             for j in range(n_dias):
                 dia = semana + timedelta(days=(arranque + j) % n_dias)
                 if dia in usados:
                     continue
-                hueco = hueco_libre(dia, dur, horarios, ocu)
+                hueco = hueco_libre(dia, dur_bloque, horarios, ocu) or hueco_libre(dia, min(dur_bloque, 60), horarios, ocu)
                 if hueco:
                     ocu.setdefault(dia, []).append(hueco)
                     usados.add(dia)
+                    minutos_asignados += (hueco[1] - hueco[0])
                     nuevas.append({
                         "id_proyecto": idp,
                         "fecha_sesion": dia.isoformat(),
@@ -897,6 +991,7 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
                     })
                     break
         semana += timedelta(days=7)
+
     return nuevas, esperadas
 
 
@@ -935,7 +1030,7 @@ def agendar_proyectos(ids: list[int]):
             .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
 
         agendables.sort(key=lambda p: (
-            -peso_prioridad_urgencia(p),
+            -calcular_puntaje_prioridad_proyecto(p, hoy),
             -(entero(p.get("puntaje_prioridad")) or 0),
             _fecha_ag(p.get("fecha_termino_estimada")),
         ))
@@ -948,7 +1043,8 @@ def agendar_proyectos(ids: list[int]):
 
         filas, esperadas = [], 0
         for p in agendables:
-            nuevas, esp = repartir_proyecto(p, horarios, ocu, hoy)
+            dur_proy = duracion_bloque_minutos_proyecto(p, int(round(estimar_horas_requeridas_proyecto(p) * 60)))
+            nuevas, esp = repartir_proyecto(p, horarios, ocu, hoy, dur=dur_proy)
             filas += nuevas
             esperadas += esp
         for i in range(0, len(filas), 200):
@@ -959,11 +1055,11 @@ def agendar_proyectos(ids: list[int]):
             return ("aviso", "La fecha de entrega ya pasó, por lo que no se agendaron bloques nuevos.")
         faltan = esperadas - len(filas)
         if faltan == 0 and not sin_fecha:
-            return ("ok", f"Se agendaron {len(filas)} sesiones de trabajo en tu calendario.")
+            return ("ok", f"Se agendaron {len(filas)} sesiones de trabajo coherentes en tu calendario.")
         return (
             "aviso",
             f"Se agendaron {len(filas)} sesiones de trabajo en tu calendario. "
-            f"Si necesitas más disponibilidad, puedes ampliar tu jornada en la sección Personal.",
+            f"Si necesitas más disponibilidad antes de la entrega, puedes ampliar tu jornada en la sección Personal.",
         )
     except Exception:  # noqa: BLE001
         return ("aviso", "No fue posible actualizar los bloques en el calendario en este momento.")
@@ -1054,7 +1150,7 @@ def reagendar_por_bloqueo(
         _leer("sesion_programada", col_fecha="fecha_sesion", desde=hoy, hasta=max_fin, orden="id_sesion"),
     )
 
-    afectadas.sort(key=lambda s: -peso_prioridad_urgencia(proyectos_map.get(entero(s.get("id_proyecto")), {})))
+    afectadas.sort(key=lambda s: -calcular_puntaje_prioridad_proyecto(proyectos_map.get(entero(s.get("id_proyecto")), {}), hoy))
     reagendadas = 0
     for s in afectadas:
         idp = entero(s.get("id_proyecto"))
@@ -1063,7 +1159,7 @@ def reagendar_por_bloqueo(
         f_lim = _fecha_ag(p.get("fecha_termino_estimada")) or max_fin
         if f_lim < hoy:
             f_lim = max_fin
-        dur = max(DURACION_SESION_MIN, (_min_ag(s.get("hora_fin")) or 0) - (_min_ag(s.get("hora_inicio")) or 0))
+        dur = max(60, (_min_ag(s.get("hora_fin")) or 0) - (_min_ag(s.get("hora_inicio")) or DURACION_SESION_MIN))
 
         cur = max(f_orig, hoy)
         hueco_hallado = None
@@ -1392,7 +1488,6 @@ CSS = """
 [data-testid="stHeader"], #MainMenu, footer { display: none !important; }
 [data-testid="stElementContainer"]:has(> style), .element-container:has(> style) { display: none !important; }
 
-/* Ocultar contador de caracteres (ej. 12/12) y ayuda de submit en formularios */
 [data-testid="stCharCounter"],
 [data-testid="InputInstructions"],
 small:has-text("Press Enter"),
@@ -1614,7 +1709,6 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .etapas-bar b { font-size: 13px; font-weight: 600; color: #20243c; }
 .etapas-bar span { font-size: 12px; color: #5b6472; }
 
-/* Las 7 etapas visibles completas en una fila sin recortes */
 [class*="st-key-etapas_fila_"] {
     overflow: visible !important;
     padding-bottom: 6px !important;
@@ -2859,6 +2953,7 @@ def sincronizar_planilla_general_sheets():
     if errores:
         st.warning("Observaciones en la sincronización:\n- " + "\n- ".join(errores))
 
+
 def pg_planillas():
     encabezado(
         "Cargar planillas",
@@ -3920,8 +4015,6 @@ def datos_cliente():
     return p, pe, etapas_id
 
 
-
-
 def enviar_mensaje_contacto(
     id_cliente: int | None,
     id_proyecto: int | None,
@@ -4000,6 +4093,7 @@ def enviar_mensaje_contacto(
     if error_correo:
         return False, f"El mensaje quedó guardado, pero no se pudo despachar el correo: {error_correo}", None
     return True, "Mensaje guardado en el sistema.", None
+
 
 def pg_cliente_inicio():
     u = cabecera_cliente()
