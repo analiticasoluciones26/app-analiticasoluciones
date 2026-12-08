@@ -324,20 +324,44 @@ def desactivar_traduccion_navegador():
         """
         <script>
         (function() {
+            function aplicarSinTraducir(doc) {
+                if (!doc) return;
+                try {
+                    doc.documentElement.setAttribute('lang', 'es');
+                    doc.documentElement.setAttribute('xml:lang', 'es');
+                    doc.documentElement.setAttribute('translate', 'no');
+                    doc.documentElement.classList.add('notranslate');
+                    if (doc.body) {
+                        doc.body.setAttribute('lang', 'es');
+                        doc.body.setAttribute('translate', 'no');
+                        doc.body.classList.add('notranslate');
+                    }
+                    if (doc.head) {
+                        if (!doc.head.querySelector('meta[name="google"][content="notranslate"]')) {
+                            var metaG = doc.createElement('meta');
+                            metaG.setAttribute('name', 'google');
+                            metaG.setAttribute('content', 'notranslate');
+                            doc.head.appendChild(metaG);
+                        }
+                        if (!doc.head.querySelector('meta[http-equiv="Content-Language"]')) {
+                            var metaL = doc.createElement('meta');
+                            metaL.setAttribute('http-equiv', 'Content-Language');
+                            metaL.setAttribute('content', 'es');
+                            doc.head.appendChild(metaL);
+                        }
+                    }
+                } catch (e) {}
+            }
+            aplicarSinTraducir(document);
             try {
-                var doc = window.parent.document;
-                doc.documentElement.setAttribute('lang', 'es');
-                doc.documentElement.setAttribute('translate', 'no');
-                doc.documentElement.classList.add('notranslate');
-                if (doc.body) {
-                    doc.body.setAttribute('translate', 'no');
-                    doc.body.classList.add('notranslate');
-                }
-                if (!doc.querySelector('meta[name="google"][content="notranslate"]')) {
-                    var meta = doc.createElement('meta');
-                    meta.name = 'google';
-                    meta.content = 'notranslate';
-                    doc.head.appendChild(meta);
+                var pDoc = window.parent.document;
+                aplicarSinTraducir(pDoc);
+                if (!window.parent.__asNoTranslateObserver && pDoc.body) {
+                    var obs = new MutationObserver(function() {
+                        aplicarSinTraducir(pDoc);
+                    });
+                    obs.observe(pDoc.body, { attributes: true, attributeFilter: ['translate', 'lang', 'class'], childList: false });
+                    window.parent.__asNoTranslateObserver = obs;
                 }
             } catch (e) {}
         })();
@@ -521,7 +545,7 @@ def limpia_rut_cmp(s: str | None) -> str:
 
 def norm_estado(v) -> str:
     s = (limpio(v) or "").strip().lower()
-    if s in ("terminado", "terminada", "finalizado", "completado", "entregado"):
+    if s in ("terminado", "terminada", "finalizado", "completado", "entregado", "desplegado", "desplegada"):
         return ESTADO_TERMINADO
     if s in ("activo", "activa", "en curso", "iniciado"):
         return ESTADO_EN_CURSO
@@ -702,10 +726,10 @@ def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  AGENDA · bloques coherentes según prioridad, urgencia y fecha de entrega
+#  AGENDA · bloques coherentes en todo el plazo + liberación al desplegar
 # ══════════════════════════════════════════════════════════════════════
 DURACION_SESION_MIN = 120
-SESIONES_MAX_SEMANA = 7
+SESIONES_MAX_SEMANA = 5
 PASO_MIN = 30
 ESTADOS_SESION_OCUPAN = ("programada", "realizada")
 
@@ -792,8 +816,8 @@ def peso_prioridad_urgencia(p: dict) -> int:
     return int(round(calcular_puntaje_prioridad_proyecto(p)))
 
 
-def estimar_horas_requeridas_proyecto(p: dict) -> float:
-    """Estima las horas totales de trabajo coherentes para completar el proyecto."""
+def estimar_horas_requeridas_proyecto(p: dict, hoy: date | None = None) -> float:
+    """Estima las horas totales del proyecto escaladas de forma coherente con su duración."""
     tipo_txt = (limpio(p.get("tipo_proyecto")) or "otro").strip().lower()
     base = HORAS_BASE_POR_TIPO.get(tipo_txt, 14.0)
 
@@ -803,9 +827,23 @@ def estimar_horas_requeridas_proyecto(p: dict) -> float:
     freq_val = min(max(entero(p.get("frecuencia")) or 3, 1), 5)
     imp_val = min(max(entero(p.get("impacto")) or 3, 1), 5)
 
-    factor = 0.72 + (prio_val * 0.12) + (urg_val * 0.06) + (imp_val * 0.05) + (freq_val * 0.04)
-    horas_estimadas = round(base * factor, 1)
-    return max(4.0, min(120.0, horas_estimadas))
+    factor = 0.72 + (prio_val * 0.10) + (urg_val * 0.05) + (imp_val * 0.04) + (freq_val * 0.03)
+    horas_base_ajustadas = base * factor
+
+    ref_hoy = hoy or hoy_agenda()
+    inicio = max(_fecha_ag(p.get("fecha_inicio")) or ref_hoy, ref_hoy)
+    fin = _fecha_ag(p.get("fecha_termino_estimada"))
+    if fin is not None and fin >= inicio:
+        semanas_totales = max(1.0, ((fin - inicio).days + 1) / 7.0)
+        # Ritmo semanal coherente según prioridad/urgencia y frecuencia declarada
+        ritmo_semanal_h = max(1.5, min(6.0, 1.5 + (freq_val * 0.45) + (prio_val * 0.5) + (0.4 if urg_val >= 4 else 0.0)))
+        horas_por_duracion = semanas_totales * ritmo_semanal_h
+        # Combina carga intrínseca del proyecto con su extensión temporal para no comprimir 3 meses en 3 semanas
+        horas_estimadas = max(horas_base_ajustadas, min(horas_por_duracion, horas_base_ajustadas + semanas_totales * 1.4))
+    else:
+        horas_estimadas = horas_base_ajustadas
+
+    return round(max(4.0, min(160.0, horas_estimadas)), 1)
 
 
 def duracion_bloque_minutos_proyecto(p: dict, minutos_restantes: int) -> int:
@@ -816,11 +854,11 @@ def duracion_bloque_minutos_proyecto(p: dict, minutos_restantes: int) -> int:
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
 
     if prio_str == "alta" or urg_val >= 4:
-        ideal = 150  # 2.5 h para proyectos de alta prioridad o urgencia
+        ideal = 150  # 2.5 h para alta prioridad o urgencia
     elif prio_str == "media" or urg_val == 3:
         ideal = 120  # 2.0 h estándar
     else:
-        ideal = 90   # 1.5 h para prioridad baja y menor urgencia
+        ideal = 90   # 1.5 h para baja prioridad / menor urgencia
 
     if minutos_restantes <= ideal:
         return max(60, ((minutos_restantes + PASO_MIN - 1) // PASO_MIN) * PASO_MIN)
@@ -828,25 +866,26 @@ def duracion_bloque_minutos_proyecto(p: dict, minutos_restantes: int) -> int:
 
 
 def sesiones_semanales_proyecto(p: dict, hoy: date | None = None) -> int:
-    """Calcula las sesiones semanales coherentes para alcanzar la entrega antes de fecha_termino_estimada."""
-    base_freq = min(max(entero(p.get("frecuencia")) or 1, 1), SESIONES_MAX_SEMANA)
+    """Calcula las sesiones semanales distribuidas en todo el plazo entre inicio y fecha_termino_estimada."""
+    base_freq = min(max(entero(p.get("frecuencia")) or 2, 1), 3)
     prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
 
-    bonus_prio = {"baja": 0, "media": 1, "alta": 2}.get(prio_str, 1)
-    bonus_urg = 1 if urg_val >= 4 else (0 if urg_val >= 2 else -1)
-    sesiones_sem = max(1, min(SESIONES_MAX_SEMANA, base_freq + bonus_prio + bonus_urg))
+    bonus_prio = {"baja": 0, "media": 0, "alta": 1}.get(prio_str, 0)
+    bonus_urg = 1 if urg_val >= 4 else 0
+    sesiones_sem = max(1, min(4, base_freq + bonus_prio + bonus_urg))
 
     ref_hoy = hoy or hoy_agenda()
     inicio = max(_fecha_ag(p.get("fecha_inicio")) or ref_hoy, ref_hoy)
     fin = _fecha_ag(p.get("fecha_termino_estimada"))
     if fin is not None and fin >= inicio:
         semanas_disp = max(1.0, ((fin - inicio).days + 1) / 7.0)
-        horas_totales = estimar_horas_requeridas_proyecto(p)
+        horas_totales = estimar_horas_requeridas_proyecto(p, ref_hoy)
         dur_min = duracion_bloque_minutos_proyecto(p, int(round(horas_totales * 60)))
         bloques_necesarios = max(1, int(math.ceil((horas_totales * 60.0) / max(60, dur_min))))
-        sesiones_por_plazo = int(math.ceil(bloques_necesarios / semanas_disp))
-        sesiones_sem = max(sesiones_sem, min(SESIONES_MAX_SEMANA, sesiones_por_plazo))
+        # Distribuye los bloques across TODAS las semanas disponibles del proyecto
+        sesiones_por_plazo = max(1, int(math.ceil(bloques_necesarios / semanas_disp)))
+        sesiones_sem = max(1, min(SESIONES_MAX_SEMANA, max(sesiones_sem, sesiones_por_plazo)))
 
     return sesiones_sem
 
@@ -945,36 +984,45 @@ def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
 
 
 def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: int = DURACION_SESION_MIN):
-    """Reparte bloques coherentes de trabajo entre inicio y fecha_termino_estimada respetando urgencia."""
+    """Reparte bloques de trabajo de forma uniforme a lo largo de todo el rango inicio..fecha_termino_estimada."""
     inicio = max(_fecha_ag(p.get("fecha_inicio")) or hoy, hoy)
     fin = _fecha_ag(p.get("fecha_termino_estimada"))
     if fin is None or fin < inicio:
         return [], 0
 
-    freq = sesiones_semanales_proyecto(p, hoy)
-    horas_objetivo = estimar_horas_requeridas_proyecto(p)
+    horas_objetivo = estimar_horas_requeridas_proyecto(p, hoy)
     minutos_objetivo = int(round(horas_objetivo * 60))
     idp = entero(p.get("id_proyecto"))
 
-    nuevas, esperadas = [], 0
-    minutos_asignados = 0
-    semana = inicio
+    total_dias = (fin - inicio).days + 1
+    total_semanas = max(1, int(math.ceil(total_dias / 7.0)))
+    freq_max_sem = sesiones_semanales_proyecto(p, hoy)
+    bloques_deseados = max(1, int(math.ceil(minutos_objetivo / max(60, dur))))
+    bloques_tope_plazo = total_semanas * freq_max_sem
+    bloques_objetivo = min(bloques_deseados, bloques_tope_plazo)
 
-    while semana <= fin and minutos_asignados < minutos_objetivo:
-        n_dias = min(7, (fin - semana).days + 1)
-        cuota = freq if n_dias == 7 else min(freq, max(1, round(freq * n_dias / 7)))
-        bloques_restantes_meta = max(1, int(math.ceil((minutos_objetivo - minutos_asignados) / max(60, dur))))
-        cuota_efectiva = min(cuota, bloques_restantes_meta)
-        esperadas += cuota_efectiva
+    # Cuota base por semana repartida uniformemente en todas las semanas hasta la entrega
+    cuota_base_sem = max(1, bloques_objetivo // total_semanas)
+    resto_bloques = bloques_objetivo - (cuota_base_sem * total_semanas)
+
+    nuevas = []
+    minutos_asignados = 0
+    semana_idx = 0
+    semana_inicio = inicio
+
+    while semana_inicio <= fin and len(nuevas) < bloques_objetivo and minutos_asignados < minutos_objetivo:
+        n_dias = min(7, (fin - semana_inicio).days + 1)
+        cuota_sem = cuota_base_sem + (1 if semana_idx < resto_bloques else 0)
+        cuota_sem = min(cuota_sem, freq_max_sem, bloques_objetivo - len(nuevas))
 
         usados: set[date] = set()
-        for k in range(cuota_efectiva):
-            if minutos_asignados >= minutos_objetivo:
+        for k in range(cuota_sem):
+            if minutos_asignados >= minutos_objetivo or len(nuevas) >= bloques_objetivo:
                 break
             dur_bloque = duracion_bloque_minutos_proyecto(p, minutos_objetivo - minutos_asignados)
-            arranque = (k * 7) // max(1, cuota_efectiva)
+            arranque = (k * n_dias) // max(1, cuota_sem)
             for j in range(n_dias):
-                dia = semana + timedelta(days=(arranque + j) % n_dias)
+                dia = semana_inicio + timedelta(days=(arranque + j) % n_dias)
                 if dia in usados:
                     continue
                 hueco = hueco_libre(dia, dur_bloque, horarios, ocu) or hueco_libre(dia, min(dur_bloque, 60), horarios, ocu)
@@ -990,16 +1038,22 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
                         "estado_sesion": "programada",
                     })
                     break
-        semana += timedelta(days=7)
 
-    return nuevas, esperadas
+        semana_inicio += timedelta(days=7)
+        semana_idx += 1
+
+    return nuevas, bloques_objetivo
 
 
 def limpiar_sesiones_proyecto_finalizado(id_proyecto: int):
-    hoy = hoy_agenda()
-    sb().table("sesion_programada").delete().eq("id_proyecto", int(id_proyecto)) \
-        .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
-    invalidar()
+    """Libera/elimina todos los bloques programados ocupados por un proyecto completado o desplegado."""
+    try:
+        sb().table("sesion_programada").delete() \
+            .eq("id_proyecto", int(id_proyecto)) \
+            .eq("estado_sesion", "programada").execute()
+        invalidar()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def agendar_proyectos(ids: list[int]):
@@ -1011,10 +1065,10 @@ def agendar_proyectos(ids: list[int]):
         agendables, sin_fecha = [], []
         for p in _leer("proyecto", "id_proyecto", ids):
             raw = (limpio(p.get("estado_proyecto")) or "").strip().lower()
+            idp_actual = entero(p.get("id_proyecto"))
             if raw == "cancelado" or norm_estado(raw) == ESTADO_TERMINADO:
-                idp_fin = entero(p.get("id_proyecto"))
-                if idp_fin is not None and norm_estado(raw) == ESTADO_TERMINADO:
-                    limpiar_sesiones_proyecto_finalizado(idp_fin)
+                if idp_actual is not None:
+                    limpiar_sesiones_proyecto_finalizado(idp_actual)
                 continue
             (agendables if _fecha_ag(p.get("fecha_termino_estimada")) else sin_fecha).append(p)
         if not agendables:
@@ -1026,8 +1080,10 @@ def agendar_proyectos(ids: list[int]):
         if not [h for h in horarios if h.get("activo") is not False]:
             return ("aviso", "Configura tu horario laboral en la sección Personal para agendar los bloques automáticamente.")
 
-        sb().table("sesion_programada").delete().in_("id_proyecto", ids) \
-            .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
+        ids_agendables = [entero(p.get("id_proyecto")) for p in agendables if entero(p.get("id_proyecto")) is not None]
+        if ids_agendables:
+            sb().table("sesion_programada").delete().in_("id_proyecto", ids_agendables) \
+                .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
 
         agendables.sort(key=lambda p: (
             -calcular_puntaje_prioridad_proyecto(p, hoy),
@@ -1043,7 +1099,7 @@ def agendar_proyectos(ids: list[int]):
 
         filas, esperadas = [], 0
         for p in agendables:
-            dur_proy = duracion_bloque_minutos_proyecto(p, int(round(estimar_horas_requeridas_proyecto(p) * 60)))
+            dur_proy = duracion_bloque_minutos_proyecto(p, int(round(estimar_horas_requeridas_proyecto(p, hoy) * 60)))
             nuevas, esp = repartir_proyecto(p, horarios, ocu, hoy, dur=dur_proy)
             filas += nuevas
             esperadas += esp
@@ -1055,7 +1111,7 @@ def agendar_proyectos(ids: list[int]):
             return ("aviso", "La fecha de entrega ya pasó, por lo que no se agendaron bloques nuevos.")
         faltan = esperadas - len(filas)
         if faltan == 0 and not sin_fecha:
-            return ("ok", f"Se agendaron {len(filas)} sesiones de trabajo coherentes en tu calendario.")
+            return ("ok", f"Se agendaron {len(filas)} sesiones de trabajo distribuidas en el plazo del proyecto.")
         return (
             "aviso",
             f"Se agendaron {len(filas)} sesiones de trabajo en tu calendario. "
@@ -1155,6 +1211,8 @@ def reagendar_por_bloqueo(
     for s in afectadas:
         idp = entero(s.get("id_proyecto"))
         p = proyectos_map.get(idp, {})
+        if norm_estado(p.get("estado_proyecto")) == ESTADO_TERMINADO:
+            continue
         f_orig = _fecha_ag(s.get("fecha_sesion")) or hoy
         f_lim = _fecha_ag(p.get("fecha_termino_estimada")) or max_fin
         if f_lim < hoy:
@@ -1429,10 +1487,15 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
             cur += timedelta(days=1)
 
     proy = consulta("proyecto")
-    nombres_proy = {
-        entero(p.get("id_proyecto")): limpio(p.get("nombre_proyecto")) or "Proyecto"
-        for p in proy.to_dict("records") if entero(p.get("id_proyecto")) is not None
-    }
+    info_proy = {}
+    for p in proy.to_dict("records"):
+        idp_item = entero(p.get("id_proyecto"))
+        if idp_item is not None:
+            info_proy[idp_item] = (
+                limpio(p.get("nombre_proyecto")) or "Proyecto",
+                norm_estado(p.get("estado_proyecto")),
+            )
+
     for s in sesiones_mes(anio, mes):
         est_s = (limpio(s.get("estado_sesion")) or "programada").strip().lower()
         if est_s == "cancelada":
@@ -1441,13 +1504,16 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
         fch = pd.to_datetime(s.get("fecha_sesion"), errors="coerce")
         if idp is None or pd.isna(fch) or not (mes_ini <= fch.date() <= mes_fin):
             continue
+        nom_p_item, est_p_item = info_proy.get(idp, ("Proyecto", ESTADO_EN_CURSO))
+        if est_p_item == ESTADO_TERMINADO and est_s == "programada":
+            continue
         cod = codigo_proyecto(idp)
         hecho = est_s == "realizada"
         filas.append({
             "fecha": pd.Timestamp(fch.date()),
             "hora_inicio": hora_txt(s.get("hora_inicio")),
             "hora_fin": hora_txt(s.get("hora_fin")),
-            "titulo": f"{'✓ ' if hecho else ''}{cod} · {nombres_proy.get(idp, 'Proyecto')}",
+            "titulo": f"{'✓ ' if hecho else ''}{cod} · {nom_p_item}",
             "categoria": "Sesión de trabajo",
             "detalle": "Bloque realizado ✓" if hecho else f"Bloque de trabajo · {cod}",
             "id_sesion": entero(s.get("id_sesion")),
@@ -2332,7 +2398,7 @@ def lista_proyectos(df: pd.DataFrame):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Inicio (Hola, Jorge + dashboards KPI + resumen de proyectos)
+#  ADMINISTRACIÓN · Inicio
 # ══════════════════════════════════════════════════════════════════════
 def pg_dashboard():
     p = proyectos_df()
@@ -2929,7 +2995,10 @@ def sincronizar_planilla_general_sheets():
                     res_up = sb().table("proyecto").insert(payload).execute()
                 idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_sheet
                 if idp_saved is not None:
-                    ids_agendar.append(idp_saved)
+                    if est == ESTADO_TERMINADO:
+                        limpiar_sesiones_proyecto_finalizado(idp_saved)
+                    else:
+                        ids_agendar.append(idp_saved)
                 procesados += 1
 
         if ids_agendar:
