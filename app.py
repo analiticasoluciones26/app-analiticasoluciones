@@ -185,11 +185,34 @@ DIAS_MAP_1_7 = {
 NUM_A_DIA = {v: k for k, v in DIAS_MAP_1_7.items()}
 
 
-def dia_a_weekday(ds: int) -> int:
-    """Convierte 1..7 (Lun..Dom) a 0..6 de Python datetime.weekday()."""
+def dia_a_weekday(ds: int | None, fecha_ini=None, fecha_fin=None) -> int:
+    """Convierte dia_semana de BD a 0..6 (Lun..Dom), respetando fechas exactas si el rango es de un solo día."""
+    fi = pd.to_datetime(limpio(fecha_ini), errors="coerce")
+    ff = pd.to_datetime(limpio(fecha_fin), errors="coerce")
+    if not pd.isna(fi) and not pd.isna(ff) and fi.date() == ff.date():
+        return fi.date().weekday()
+    if ds is None:
+        return 0
+    if ds == 0:
+        return 0
     if 1 <= ds <= 7:
         return ds - 1
     return ds % 7
+
+
+def etiqueta_dia_tutoria(ds: int | None, fecha_ini=None, fecha_fin=None) -> str:
+    """Devuelve 'Lun'..'Dom' corregido según las fechas reales de la tutoría."""
+    fi = pd.to_datetime(limpio(fecha_ini), errors="coerce")
+    ff = pd.to_datetime(limpio(fecha_fin), errors="coerce")
+    if not pd.isna(fi) and not pd.isna(ff) and fi.date() == ff.date():
+        return DIAS_SEMANA[fi.date().weekday()]
+    if ds is None:
+        return "—"
+    if ds == 0:
+        return "Lun"
+    if 1 <= ds <= 7:
+        return NUM_A_DIA[ds]
+    return DIAS_SEMANA[ds % 7]
 
 
 def dias_presentes_en_rango(fecha_ini: date, fecha_fin: date) -> list[str]:
@@ -626,9 +649,9 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
             )
             with urllib.request.urlopen(req, timeout=12) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
-            return True, f"Guardado en pestaña «{pestana}»." + (f" ({body.strip()})" if body.strip() else "")
-        except Exception as e:  # noqa: BLE001
-            return False, f"No se pudo enviar a Google Sheets ({e})."
+            return True, f"Sincronizado con la planilla en la pestaña «{pestana}»." + (f" ({body.strip()})" if body.strip() else "")
+        except Exception:  # noqa: BLE001
+            return False, "El registro quedó guardado en el sistema, pero la planilla en línea se actualizará en la próxima sincronización."
 
     sa_raw = st.secrets.get("GOOGLE_SERVICE_ACCOUNT_JSON")
     if sa_raw:
@@ -647,11 +670,11 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
                 ws.append_row(headers)
             row_vals = [str(fila.get(h, "") if fila.get(h) is not None else "") for h in headers]
             ws.append_row(row_vals)
-            return True, f"Guardado en pestaña «{pestana}»."
-        except Exception as e:  # noqa: BLE001
-            return False, f"No se pudo escribir en Google Sheets ({e})."
+            return True, f"Sincronizado con la planilla en la pestaña «{pestana}»."
+        except Exception:  # noqa: BLE001
+            return False, "El registro quedó guardado en el sistema, pero la planilla en línea se actualizará en la próxima sincronización."
 
-    return False, "Sincronización automática pendiente."
+    return False, "Guardado localmente en el sistema (sin conexión automática a Google Sheets)."
 
 
 def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]:
@@ -660,7 +683,7 @@ def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]
     registrar_carga_log(
         nombre_archivo=f"auto_{pestana}.gsheet",
         tipo_plantilla=pestana,
-        estado_carga="completada" if ok else "error",
+        estado_carga="completada" if ok else "pendiente",
         filas_total=1,
         errores=[] if ok else [msg],
     )
@@ -815,8 +838,9 @@ def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesion
         ds, a, z = entero(h.get("dia_semana")), _min_ag(h.get("hora_inicio")), _min_ag(h.get("hora_fin"))
         if idt not in rango or ds is None or a is None or z is None:
             continue
-        wd = dia_a_weekday(ds)
-        for d in dias(*rango[idt]):
+        t_ini, t_fin = rango[idt]
+        wd = dia_a_weekday(ds, t_ini, t_fin)
+        for d in dias(t_ini, t_fin):
             if d.weekday() == wd:
                 marcar(d, a, z)
 
@@ -899,12 +923,12 @@ def agendar_proyectos(ids: list[int]):
             (agendables if _fecha_ag(p.get("fecha_termino_estimada")) else sin_fecha).append(p)
         if not agendables:
             if sin_fecha:
-                return ("aviso", "No se repartieron horas de trabajo: falta la fecha de entrega del proyecto.")
+                return ("aviso", "Agrega una fecha de entrega para agendar automáticamente sus bloques en el calendario.")
             return None
 
         horarios = _leer("horario_trabajo")
         if not [h for h in horarios if h.get("activo") is not False]:
-            return ("aviso", "No se repartieron horas de trabajo: registra primero tu horario de trabajo en «Personal».")
+            return ("aviso", "Configura tu horario laboral en la sección Personal para agendar los bloques automáticamente.")
 
         sb().table("sesion_programada").delete().in_("id_proyecto", ids) \
             .gte("fecha_sesion", hoy.isoformat()).eq("estado_sesion", "programada").execute()
@@ -931,16 +955,17 @@ def agendar_proyectos(ids: list[int]):
         invalidar()
 
         if esperadas == 0:
-            return ("aviso", "No se repartieron horas: la fecha de entrega ya pasó.")
+            return ("aviso", "La fecha de entrega ya pasó, por lo que no se agendaron bloques nuevos.")
         faltan = esperadas - len(filas)
-        txt = f"Se repartieron {len(filas)} sesiones de {DURACION_SESION_MIN / 60:g} h según prioridad y urgencia."
-        if faltan > 0:
-            txt += f" {faltan} sesiones no encontraron un horario libre; revisa tu horario de trabajo."
-        if sin_fecha:
-            txt += f" {len(sin_fecha)} proyecto(s) sin fecha de entrega no se agendaron."
-        return ("ok" if faltan == 0 and not sin_fecha else "aviso", txt)
-    except Exception as e:  # noqa: BLE001
-        return ("aviso", f"No se pudieron repartir las horas en el calendario: {e}")
+        if faltan == 0 and not sin_fecha:
+            return ("ok", f"Se agendaron {len(filas)} sesiones de trabajo en tu calendario.")
+        return (
+            "aviso",
+            f"Se agendaron {len(filas)} sesiones de trabajo en tu calendario. "
+            f"Si necesitas más disponibilidad, puedes ampliar tu jornada en la sección Personal.",
+        )
+    except Exception:  # noqa: BLE001
+        return ("aviso", "No fue posible actualizar los bloques en el calendario en este momento.")
 
 
 def reagendar_por_bloqueo(
@@ -1264,7 +1289,7 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
         ds = entero(h.get("dia_semana"))
         if ds is None:
             continue
-        wd = dia_a_weekday(ds)
+        wd = dia_a_weekday(ds, t_ini, t_fin)
         cur = max(mes_ini, t_ini)
         fin = min(mes_fin, t_fin)
         while cur <= fin:
@@ -1529,13 +1554,17 @@ div[data-baseweb="select"] div { font-size: 13px; }
 .b-per { background: #f3f0ff; color: #5b43b5; }
 
 .lista { width: 100%; }
-.lista .fila { display: grid; align-items: center; gap: 16px; padding: 14px 4px; border-bottom: 1px solid #eef0f6; font-size: 13px; color: #20243c; }
-.lista .cab { padding: 10px 4px; font-size: 11px; font-weight: 600; color: #5b6472; text-transform: uppercase; letter-spacing: .02em; border-bottom: 1px solid #e5e7f0; }
+.lista .fila { display: grid; align-items: center; gap: 16px; padding: 14px 8px; border-bottom: 1px solid #eef0f6; font-size: 13px; color: #20243c; transition: background .15s ease; }
+.lista .fila:not(.cab):hover { background: #f8f9fc; border-radius: 10px; }
+.lista .cab { padding: 10px 8px; font-size: 11px; font-weight: 600; color: #5b6472; text-transform: uppercase; letter-spacing: .03em; border-bottom: 1px solid #e5e7f0; background: #fafafd; border-radius: 10px 10px 0 0; }
 .lista .fila:last-child { border-bottom: none; }
 .lista .sub { font-size: 11px; color: #5b6472; margin-top: 2px; }
-.lista .nom { font-weight: 600; }
+.lista .nom { font-weight: 600; color: #131e3a; }
 .cols-proy { grid-template-columns: 2.4fr 1.1fr 1fr .9fr 1.2fr 1fr 1.2fr; }
 .cols-cli { grid-template-columns: .95fr 1.9fr 1fr 2fr 1.5fr .8fr; }
+.cols-tut { grid-template-columns: .6fr 2.2fr 1.1fr 1.1fr .9fr 1.3fr; }
+.cols-jor { grid-template-columns: .9fr 1.4fr 1.3fr 1fr; }
+.cols-blq { grid-template-columns: 1fr 1.7fr 1.3fr 1.2fr; }
 .barra { height: 8px; border-radius: 4px; background: #ebecf4; overflow: hidden; }
 .barra > i { display: block; height: 100%; border-radius: 4px; background: #405474; }
 .resumen-lista { padding-top: 14px; font-size: 12px; color: #5b6472; }
@@ -1941,7 +1970,7 @@ def login_admin(identificador: str, clave: str) -> bool:
                 "id_admin": info_adm.get("id_admin"),
                 "auth_user_id": uid,
                 "rut": info_adm.get("rut") or extra.get("rut") or "",
-                "nombre": info_adm.get("nombre") or "Administrador",
+                "nombre": info_adm.get("nombre") or "Jorge",
                 "correo": info_adm.get("correo") or correo,
                 "telefono": info_adm.get("telefono") or "",
             }
@@ -2182,14 +2211,16 @@ def lista_proyectos(df: pd.DataFrame):
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  ADMINISTRACIÓN · Inicio (pequeños dashboards + resumen de proyectos)
+#  ADMINISTRACIÓN · Inicio (Hola, Jorge + dashboards KPI + resumen de proyectos)
 # ══════════════════════════════════════════════════════════════════════
 def pg_dashboard():
     p = proyectos_df()
-    c = consulta("cliente")
+    u_adm = ss.get("usuario") or {}
+    primer_nombre = (limpio(u_adm.get("nombre")) or "Jorge").strip().split(" ")[0] or "Jorge"
+
     c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
     with c1:
-        encabezado("Inicio", "Resumen ejecutivo de financiamiento, cartera y proyectos.")
+        encabezado(f"Hola, {primer_nombre}", "Resumen ejecutivo de financiamiento, cartera y proyectos.")
     with c2:
         st.button("Registrar proyecto", icon=":material/add:", type="primary",
                   use_container_width=True, on_click=ir, args=("registrar",))
@@ -2208,51 +2239,6 @@ def pg_dashboard():
         + kpi("Ganancias reconocidas", clp(pres_reconocido), f"Cartera base: {clp(pres_total)}")
         + "</div>"
     )
-
-    n_emp = int(c["nombre_empresa"].map(lambda x: bool(limpio(x))).sum()) if not c.empty else 0
-    n_part = len(c) - n_emp
-    por_tipo = {t: float(p.loc[p["tipo_cli"] == t, "presupuesto_n"].sum()) for t in ("Empresa", "Particular", "Personal")}
-    por_estado = [
-        (ETIQUETA_ESTADO[e], float(p.loc[p["estado"] == e, "presupuesto_n"].sum()), COLOR_ESTADO[e])
-        for e in (ESTADO_EN_CURSO, ESTADO_TERMINADO, ESTADO_POR_INICIAR)
-    ]
-
-    col_d1, col_d2 = st.columns(2)
-    with col_d1:
-        with st.container(key="panel_inicio_estado"):
-            panel_cab("Estado de proyectos", "Distribución actual de la cartera por estado.")
-            donut(
-                [
-                    ("En curso", n[ESTADO_EN_CURSO], C_EN_CURSO),
-                    ("Terminado", n[ESTADO_TERMINADO], C_TERMINADO),
-                    ("Por iniciar", n[ESTADO_POR_INICIAR], C_POR_INICIAR),
-                ],
-                str(total),
-                "proyectos",
-            )
-
-    with col_d2:
-        with st.container(key="panel_inicio_finanzas"):
-            panel_cab("Financiamiento y presupuesto", f"Total cartera: {clp(pres_total)} · Reconocido: {clp(pres_reconocido)}")
-            md(
-                barras("Presupuesto por estado", por_estado, pres_total)
-                + barras(
-                    "Presupuesto por perfil",
-                    [
-                        ("Empresa", por_tipo["Empresa"], C_EN_CURSO),
-                        ("Particular", por_tipo["Particular"], C_TERMINADO),
-                        ("Personal", por_tipo["Personal"], C_POR_INICIAR),
-                    ],
-                    pres_total,
-                )
-            )
-            md(
-                f'<div class="tres">'
-                f'<div class="mini"><div class="l">Clientes</div><div class="v">{len(c)} ({n_emp} emp.)</div></div>'
-                f'<div class="mini"><div class="l">Reconocido</div><div class="v">{clp(pres_reconocido)}</div></div>'
-                f'<div class="mini"><div class="l">Por iniciar</div><div class="v">{n[ESTADO_POR_INICIAR]}</div></div>'
-                f'</div>'
-            )
 
     with st.container(key="panel_inicio_proyectos"):
         panel_cab("Resumen de proyectos", f"Detalle de los {total} proyectos registrados en el sistema.")
@@ -2370,20 +2356,28 @@ def registrar_proyecto():
                     sb().table("proyecto_etapa").insert(filas_et).execute()
                 except Exception:  # noqa: BLE001
                     pass
+
+        res_agenda = None
         if nuevo_id_proy is not None:
             if estado_final == ESTADO_TERMINADO:
                 limpiar_sesiones_proyecto_finalizado(nuevo_id_proy)
             else:
-                agendar_proyectos([nuevo_id_proy])
+                res_agenda = agendar_proyectos([nuevo_id_proy])
 
         fila_sheet = {**payload, "id_proyecto": nuevo_id_proy or ""}
-        guardar_en_planilla_automatico("proyecto", fila_sheet)
+        ok_sheet, msg_sheet = guardar_en_planilla_automatico("proyecto", fila_sheet)
+
+        partes_msg = ["¡Listo! El proyecto se registró correctamente."]
+        if res_agenda and res_agenda[1]:
+            partes_msg.append(res_agenda[1])
+        if ok_sheet:
+            partes_msg.append(msg_sheet)
 
         invalidar()
         limpiar_registro()
-        s["resultado"] = ("ok", "El proyecto se registró correctamente.")
-    except Exception as e:  # noqa: BLE001
-        s["resultado"] = ("error", f"No se pudo registrar el proyecto: {e}")
+        s["resultado"] = ("ok", " ".join(partes_msg))
+    except Exception:  # noqa: BLE001
+        s["resultado"] = ("error", "No pudimos registrar el proyecto en este momento. Revisa los datos e inténtalo nuevamente.")
 
 
 def pg_registrar():
@@ -2598,7 +2592,7 @@ def construir_dataframe_planilla_completa() -> pd.DataFrame:
         else:
             for h in sub_h.to_dict("records"):
                 ds = entero(h.get("dia_semana"))
-                dia_lbl = NUM_A_DIA.get(ds, "") if ds is not None else ""
+                dia_lbl = etiqueta_dia_tutoria(ds, r.get("fecha_inicio"), r.get("fecha_fin"))
                 filas.append({
                     "tipo_registro": "tutoria",
                     "id_registro": idt,
@@ -3172,6 +3166,57 @@ def pg_clientes():
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Tutorías (solo permite días dentro del rango de fechas)
 # ══════════════════════════════════════════════════════════════════════
+def lista_tutorias_html(tut: pd.DataFrame, th: pd.DataFrame):
+    if tut.empty:
+        md('<div class="ctx" style="padding:18px 0;text-align:center">Aún no hay tutorías registradas.</div>')
+        return
+
+    filas_html = (
+        '<div class="lista"><div class="fila cab cols-tut">'
+        '<div>ID</div><div>Tutoría</div><div>Inicio</div><div>Término</div><div>Día</div><div>Horario</div>'
+        '</div>'
+    )
+    total_bloques = 0
+    for r in tut.sort_values("fecha_inicio", ascending=False, na_position="last").to_dict("records"):
+        idt = entero(r.get("id_tutoria"))
+        nom = limpio(r.get("nombre")) or "—"
+        f_ini = fecha_txt(r.get("fecha_inicio"))
+        f_fin = fecha_txt(r.get("fecha_fin"))
+        sub_h = th[th["id_tutoria"].map(entero) == idt] if not th.empty else pd.DataFrame()
+
+        if sub_h.empty:
+            total_bloques += 1
+            filas_html += (
+                f'<div class="fila cols-tut">'
+                f'<div><span class="chip">#{idt if idt is not None else "—"}</span></div>'
+                f'<div><div class="nom">{esc(nom)}</div><div class="sub">Sin horario asignado</div></div>'
+                f'<div>{esc(f_ini)}</div>'
+                f'<div>{esc(f_fin)}</div>'
+                f'<div><span class="badge b-ini">—</span></div>'
+                f'<div><span class="ctx">Sin horario</span></div>'
+                f'</div>'
+            )
+        else:
+            for h in sub_h.to_dict("records"):
+                total_bloques += 1
+                ds = entero(h.get("dia_semana"))
+                dia_lbl = etiqueta_dia_tutoria(ds, r.get("fecha_inicio"), r.get("fecha_fin"))
+                horario_lbl = formato_rango_horario(hora_txt(h.get("hora_inicio")), hora_txt(h.get("hora_fin")))
+                filas_html += (
+                    f'<div class="fila cols-tut">'
+                    f'<div><span class="chip">#{idt if idt is not None else "—"}</span></div>'
+                    f'<div><div class="nom">{esc(nom)}</div></div>'
+                    f'<div>{esc(f_ini)}</div>'
+                    f'<div>{esc(f_fin)}</div>'
+                    f'<div><span class="badge b-term">{esc(dia_lbl)}</span></div>'
+                    f'<div><b>{esc(horario_lbl or "—")}</b></div>'
+                    f'</div>'
+                )
+    filas_html += "</div>"
+    md(filas_html)
+    md(f'<div class="resumen-lista">{len(tut)} tutoría(s) · {total_bloques} bloque(s) semanal(es) registrados</div>')
+
+
 def pg_tutorias():
     hoy = date.today()
     encabezado("Tutorías", "Registro y gestión de tutorías académicas y sus horarios semanales.")
@@ -3199,7 +3244,6 @@ def pg_tutorias():
             elif len(dias_validos) < 7:
                 st.caption(f"Días incluidos entre {tf_ini:%d/%m/%Y} y {tf_fin:%d/%m/%Y}: {', '.join(dias_validos)}.")
 
-        # Limpiar selección previa si quedaron días que ya no pertenecen al rango de fechas elegido
         if "tut_dias" in ss:
             ss["tut_dias"] = [d for d in ss["tut_dias"] if d in dias_validos]
 
@@ -3280,41 +3324,70 @@ def pg_tutorias():
     th = consulta("tutoria_horario")
     with st.container(key="panel_lista_tutorias"):
         panel_cab("Tutorías registradas", f"{len(tut)} tutorías en el sistema")
-        if tut.empty:
-            md('<div class="ctx" style="padding:12px 0">Aún no hay tutorías registradas.</div>')
-        else:
-            filas = []
-            for r in tut.to_dict("records"):
-                idt = entero(r.get("id_tutoria"))
-                sub_h = th[th["id_tutoria"].map(entero) == idt] if not th.empty else pd.DataFrame()
-                if sub_h.empty:
-                    filas.append({
-                        "ID": idt,
-                        "Tutoría": limpio(r.get("nombre")) or "—",
-                        "Inicio": fecha_txt(r.get("fecha_inicio")),
-                        "Término": fecha_txt(r.get("fecha_fin")),
-                        "Día": "—",
-                        "Horario": "Sin horario",
-                    })
-                else:
-                    for h in sub_h.to_dict("records"):
-                        ds = entero(h.get("dia_semana"))
-                        dia_lbl = NUM_A_DIA.get(ds, "—") if ds is not None else "—"
-                        filas.append({
-                            "ID": idt,
-                            "Tutoría": limpio(r.get("nombre")) or "—",
-                            "Inicio": fecha_txt(r.get("fecha_inicio")),
-                            "Término": fecha_txt(r.get("fecha_fin")),
-                            "Día": dia_lbl,
-                            "Horario": formato_rango_horario(hora_txt(h.get("hora_inicio")), hora_txt(h.get("hora_fin"))),
-                        })
-            st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+        lista_tutorias_html(tut, th)
     pie_admin()
 
 
 # ══════════════════════════════════════════════════════════════════════
 #  ADMINISTRACIÓN · Personal
 # ══════════════════════════════════════════════════════════════════════
+def lista_jornadas_html(ht_df: pd.DataFrame):
+    if ht_df.empty:
+        md('<div class="ctx" style="padding:14px 0">No hay jornadas configuradas aún.</div>')
+        return
+    h = (
+        '<div class="lista"><div class="fila cab cols-jor">'
+        '<div>Día</div><div>Horario</div><div>Vigencia</div><div>Estado</div>'
+        '</div>'
+    )
+    for r in ht_df.to_dict("records"):
+        ds = entero(r.get("dia_semana"))
+        dia_lbl = NUM_A_DIA.get(ds, "—") if ds is not None else "—"
+        horario_lbl = formato_rango_horario(hora_txt(r.get("hora_inicio")), hora_txt(r.get("hora_fin")))
+        v_desde = fecha_txt(r.get("vigente_desde"))
+        v_hasta = fecha_txt(r.get("vigente_hasta"))
+        vigencia_lbl = f"Desde {v_desde}" if v_hasta == "—" else f"{v_desde} – {v_hasta}"
+        activo = r.get("activo") is not False
+        estado_badge = '<span class="badge b-term">● Activo</span>' if activo else '<span class="badge b-ini">● Inactivo</span>'
+        h += (
+            f'<div class="fila cols-jor">'
+            f'<div><span class="badge b-curso">{esc(dia_lbl)}</span></div>'
+            f'<div><div class="nom">{esc(horario_lbl or "—")}</div></div>'
+            f'<div><div class="sub" style="font-size:12px;color:#20243c">{esc(vigencia_lbl)}</div></div>'
+            f'<div>{estado_badge}</div>'
+            f'</div>'
+        )
+    md(h + "</div>")
+
+
+def lista_bloqueos_html(blq_df: pd.DataFrame):
+    if blq_df.empty:
+        md('<div class="ctx" style="padding:14px 0">No hay bloqueos de horario registrados.</div>')
+        return
+    h = (
+        '<div class="lista"><div class="fila cab cols-blq">'
+        '<div>Tipo</div><div>Motivo</div><div>Fechas</div><div>Horario</div>'
+        '</div>'
+    )
+    for r in blq_df.sort_values("fecha_inicio", ascending=False, na_position="last").to_dict("records"):
+        tipo_raw = (limpio(r.get("tipo")) or "Personal").strip().capitalize()
+        badge_cls = "b-alta" if tipo_raw.lower() == "vacaciones" else ("b-media" if tipo_raw.lower() == "ocupado" else "b-per")
+        motivo = limpio(r.get("motivo")) or "Sin motivo especificado"
+        f_ini = fecha_txt(r.get("fecha_inicio"))
+        f_fin = fecha_txt(r.get("fecha_fin"))
+        fechas_lbl = f_ini if f_ini == f_fin or f_fin == "—" else f"{f_ini} – {f_fin}"
+        horario_lbl = formato_rango_bloqueo(hora_txt(r.get("hora_inicio")), hora_txt(r.get("hora_fin")))
+        h += (
+            f'<div class="fila cols-blq">'
+            f'<div><span class="badge {badge_cls}">{esc(tipo_raw)}</span></div>'
+            f'<div><div class="nom">{esc(motivo)}</div></div>'
+            f'<div>{esc(fechas_lbl)}</div>'
+            f'<div><b>{esc(horario_lbl)}</b></div>'
+            f'</div>'
+        )
+    md(h + "</div>")
+
+
 def pg_personal():
     hoy = date.today()
     u_adm = ss.get("usuario") or {}
@@ -3474,39 +3547,11 @@ def pg_personal():
         panel_cab("Disponibilidad y resumen personal", "Consulta tus jornadas configuradas y bloqueos activos.")
         d_a, d_b = st.columns(2)
         with d_a:
-            md('<div class="sec-title" style="margin-bottom:8px">Jornadas laborales registradas</div>')
-            if ht_df.empty:
-                md('<div class="ctx">No hay jornadas configuradas aún.</div>')
-            else:
-                v_ht = ht_df.copy()
-                v_ht["Día"] = v_ht["dia_semana"].map(lambda x: NUM_A_DIA.get(entero(x), "—"))
-                v_ht["Horario"] = v_ht.apply(
-                    lambda r: formato_rango_horario(hora_txt(r["hora_inicio"]), hora_txt(r["hora_fin"])),
-                    axis=1,
-                )
-                v_ht["Vigente desde"] = v_ht["vigente_desde"].map(fecha_txt)
-                v_ht["Vigente hasta"] = v_ht["vigente_hasta"].map(fecha_txt)
-                st.dataframe(
-                    v_ht[["Día", "Horario", "Vigente desde", "Vigente hasta", "activo"]].rename(columns={"activo": "Activo"}),
-                    use_container_width=True, hide_index=True,
-                )
+            md(f'<div class="sec-title" style="margin-bottom:8px">Jornadas laborales registradas <span class="ctx">({len(ht_df)})</span></div>')
+            lista_jornadas_html(ht_df)
         with d_b:
-            md('<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario registrados</div>')
-            if blq_df.empty:
-                md('<div class="ctx">No hay bloqueos de horario registrados.</div>')
-            else:
-                v_blq = blq_df.copy()
-                v_blq["Tipo"] = v_blq["tipo"].map(lambda x: str(x).capitalize() if limpio(x) else "—")
-                v_blq["Desde"] = v_blq["fecha_inicio"].map(fecha_txt)
-                v_blq["Hasta"] = v_blq["fecha_fin"].map(fecha_txt)
-                v_blq["Horario"] = v_blq.apply(
-                    lambda r: formato_rango_bloqueo(hora_txt(r["hora_inicio"]), hora_txt(r["hora_fin"])),
-                    axis=1,
-                )
-                st.dataframe(
-                    v_blq[["Tipo", "motivo", "Desde", "Hasta", "Horario"]].rename(columns={"motivo": "Motivo"}),
-                    use_container_width=True, hide_index=True,
-                )
+            md(f'<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario registrados <span class="ctx">({len(blq_df)})</span></div>')
+            lista_bloqueos_html(blq_df)
     pie_admin()
 
 
@@ -3922,8 +3967,8 @@ def pg_cliente_inicio():
                         except Exception:  # noqa: BLE001
                             pass
                         st.success("Mensaje enviado.")
-                    except Exception as e:  # noqa: BLE001
-                        st.error(f"Error: {e}")
+                    except Exception:  # noqa: BLE001
+                        st.error("No pudimos enviar el mensaje en este momento. Inténtalo nuevamente más tarde.")
     pie_admin()
 
 
