@@ -2684,15 +2684,47 @@ def planilla_completa_excel() -> bytes:
     return buf.getvalue()
 
 
+def _buscar_id_cliente_por_rut(rut_valor: str | None, cache_rut: dict[str, int]) -> int | None:
+    """Busca id_cliente por RUT único (normalizado sin puntos, guion ni formato) en caché o en Supabase."""
+    rut_key = limpia_rut_cmp(rut_valor)
+    if not rut_key:
+        return None
+    if rut_key in cache_rut:
+        return cache_rut[rut_key]
+
+    try:
+        filas = sb().table("cliente").select("id_cliente, rut").execute().data or []
+        for r in filas:
+            k_db = limpia_rut_cmp(r.get("rut"))
+            idc_db = entero(r.get("id_cliente"))
+            if k_db and idc_db is not None:
+                cache_rut[k_db] = idc_db
+    except Exception:  # noqa: BLE001
+        pass
+
+    return cache_rut.get(rut_key)
+
+
 def sincronizar_planilla_general_sheets():
-    """Sincroniza desde Google Sheets (pestaña general o pestañas existentes) hacia Supabase."""
+    """Sincroniza clientes y proyectos desde Google Sheets usando el RUT como clave única."""
     procesados = 0
     errores: list[str] = []
+    pestanas_leidas = 0
 
-    for pestana in (PLANILLA_GENERAL_SHEET, "clientes", "proyecto"):
+    clientes_db = consulta("cliente")
+    rut_a_id_cliente: dict[str, int] = {}
+    for r in clientes_db.to_dict("records"):
+        idc_db = entero(r.get("id_cliente"))
+        rut_db = limpia_rut_cmp(r.get("rut"))
+        if idc_db is not None and rut_db:
+            rut_a_id_cliente[rut_db] = idc_db
+
+    for pestana in (PLANILLA_GENERAL_SHEET, "clientes", "proyecto "):
         try:
             df = leer_pestana_sheets(pestana)
-        except Exception:  # noqa: BLE001
+            pestanas_leidas += 1
+        except Exception as e:  # noqa: BLE001
+            errores.append(f"[{pestana.strip()}] No se pudo leer la pestaña: {e}")
             continue
         if df.empty:
             continue
@@ -2702,11 +2734,19 @@ def sincronizar_planilla_general_sheets():
 
         for idx, fila in df.iterrows():
             tipo_reg = str(fila.get("tipo_registro", "")).strip().lower()
-            es_cli = tipo_reg == "cliente" or (not tipo_reg and "rut" in df.columns and str(fila.get("rut", "")).strip() != "")
-            es_proy = tipo_reg == "proyecto" or (not tipo_reg and "nombre_proyecto" in df.columns and str(fila.get("nombre_proyecto", "")).strip() != "")
+            rut_col = str(fila.get("rut") or fila.get("rut_cliente") or "").strip()
+
+            es_cli = tipo_reg == "cliente" or (
+                not tipo_reg and rut_col != "" and "nombre_proyecto" not in df.columns
+            ) or (
+                not tipo_reg and "rut" in df.columns and str(fila.get("rut", "")).strip() != ""
+                and str(fila.get("nombre_proyecto", "")).strip() == ""
+            )
+            es_proy = tipo_reg == "proyecto" or (
+                not tipo_reg and "nombre_proyecto" in df.columns and str(fila.get("nombre_proyecto", "")).strip() != ""
+            )
 
             if es_cli:
-                rut_raw = str(fila.get("rut", "")).strip()
                 nombre = str(fila.get("nombre_cliente") or fila.get("nombre") or "").strip()
                 correo = str(fila.get("correo_cliente") or fila.get("correo") or "").strip()
                 empresa = str(fila.get("nombre_empresa") or fila.get("empresa") or "").strip() or None
@@ -2714,17 +2754,17 @@ def sincronizar_planilla_general_sheets():
                 region = str(fila.get("region_cliente") or fila.get("region") or "").strip() or None
                 comuna = str(fila.get("comuna_cliente") or fila.get("comuna") or "").strip() or None
 
-                rut_formateado = parsear_rut_chileno(rut_raw)
+                rut_formateado = parsear_rut_chileno(rut_col)
                 if not rut_formateado or not nombre or not valida_correo(correo):
-                    errores.append(f"[{pestana}] Fila {idx + 2}: revisa RUT, nombre o correo del cliente.")
+                    errores.append(f"[{pestana.strip()}] Fila {idx + 2}: revisa RUT, nombre o correo.")
                     continue
                 if tel and not valida_telefono(tel):
-                    errores.append(f"[{pestana}] Fila {idx + 2}: teléfono inválido.")
+                    errores.append(f"[{pestana.strip()}] Fila {idx + 2}: teléfono inválido.")
                     continue
                 if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
                     comuna = None
 
-                sb().table("cliente").upsert({
+                res_cli = sb().table("cliente").upsert({
                     "rut": rut_formateado,
                     "nombre_cliente": nombre,
                     "nombre_empresa": empresa,
@@ -2733,33 +2773,47 @@ def sincronizar_planilla_general_sheets():
                     "region_cliente": region,
                     "comuna_cliente": comuna,
                 }, on_conflict="rut").execute()
+                idc_guardado = entero(((res_cli.data or [{}])[0]).get("id_cliente"))
+                if idc_guardado is None:
+                    idc_guardado = _buscar_id_cliente_por_rut(rut_formateado, {})
+                if idc_guardado is not None:
+                    rut_a_id_cliente[limpia_rut_cmp(rut_formateado)] = idc_guardado
                 procesados += 1
 
             elif es_proy:
                 nom = str(fila.get("nombre_proyecto") or fila.get("nombre") or "").strip()
-                obj = str(fila.get("objetivo", "")).strip()
+                obj = str(fila.get("objetivo") or nom).strip()
                 tipo = str(fila.get("tipo_proyecto", "")).strip() or TIPOS_PROYECTO[0]
                 prio = str(fila.get("prioridad_proyecto") or fila.get("prioridad") or "Media").strip()
                 freq_val = entero(fila.get("frecuencia"))
                 urg_val = entero(fila.get("urgencia"))
+                fact_val = entero(fila.get("factibilidad") or fila.get("facilidada"))
                 est = norm_estado(fila.get("estado_proyecto") or fila.get("estado") or ESTADO_POR_INICIAR)
                 fini_raw = str(fila.get("fecha_inicio", "")).strip()
-                fini_dt = pd.to_datetime(fini_raw, errors="coerce") if fini_raw else pd.NaT
+                fini_dt = pd.to_datetime(fini_raw, dayfirst=True, errors="coerce") if fini_raw else pd.NaT
 
-                if not nom or not obj or pd.isna(fini_dt):
-                    errores.append(f"[{pestana}] Fila {idx + 2}: revisa nombre, objetivo o fecha_inicio del proyecto.")
+                if not nom or pd.isna(fini_dt):
+                    errores.append(f"[{pestana.strip()}] Fila {idx + 2}: revisa nombre o fecha_inicio.")
                     continue
                 if freq_val is None or freq_val not in ESCALA_1_5 or urg_val is None or urg_val not in ESCALA_1_5:
-                    errores.append(f"[{pestana}] Fila {idx + 2}: frecuencia y urgencia deben ser de 1 a 5.")
+                    errores.append(f"[{pestana.strip()}] Fila {idx + 2}: frecuencia y urgencia deben ser de 1 a 5.")
+                    continue
+
+                rut_proy_raw = str(fila.get("rut_cliente") or fila.get("rut") or "").strip()
+                idc_proy = _buscar_id_cliente_por_rut(rut_proy_raw, rut_a_id_cliente)
+                if rut_proy_raw and idc_proy is None:
+                    errores.append(
+                        f"[{pestana.strip()}] Fila {idx + 2}: no se encontró ningún cliente con RUT «{rut_proy_raw}»."
+                    )
                     continue
 
                 fterm_raw = str(fila.get("fecha_termino_estimada") or fila.get("fecha_fin") or "").strip()
-                fterm_dt = pd.to_datetime(fterm_raw, errors="coerce") if fterm_raw else pd.NaT
+                fterm_dt = pd.to_datetime(fterm_raw, dayfirst=True, errors="coerce") if fterm_raw else pd.NaT
                 pres_raw = str(fila.get("presupuesto", "")).strip()
                 pres_val, _ = parsear_presupuesto(pres_raw) if pres_raw else (None, None)
 
                 payload = {
-                    "id_cliente": entero(fila.get("id_cliente")),
+                    "id_cliente": idc_proy,
                     "id_proyecto_origen": entero(fila.get("id_proyecto_origen")),
                     "nombre_proyecto": nom,
                     "objetivo": obj,
@@ -2768,7 +2822,7 @@ def sincronizar_planilla_general_sheets():
                     "frecuencia": freq_val,
                     "impacto": entero(fila.get("impacto")),
                     "urgencia": urg_val,
-                    "factibilidad": entero(fila.get("factibilidad")),
+                    "factibilidad": fact_val,
                     "estado_proyecto": est,
                     "fecha_inicio": fini_dt.date().isoformat(),
                     "fecha_termino_estimada": fterm_dt.date().isoformat() if not pd.isna(fterm_dt) else None,
@@ -2798,11 +2852,12 @@ def sincronizar_planilla_general_sheets():
     if procesados > 0:
         invalidar()
         st.success(f"Sincronización completada: {procesados} registro(s) actualizados desde Google Sheets.")
+    elif pestanas_leidas == 0:
+        st.warning("No se pudo acceder a la hoja de Google Sheets. Verifica que esté compartida como 'Cualquier persona con el enlace' (Lector).")
     elif not errores:
         st.warning("No se encontraron registros nuevos para sincronizar en Google Sheets.")
     if errores:
         st.warning("Observaciones en la sincronización:\n- " + "\n- ".join(errores))
-
 
 def pg_planillas():
     encabezado(
@@ -3945,7 +4000,7 @@ def enviar_mensaje_contacto(
     if error_correo:
         return False, f"El mensaje quedó guardado, pero no se pudo despachar el correo: {error_correo}", None
     return True, "Mensaje guardado en el sistema.", None
-    
+
 def pg_cliente_inicio():
     u = cabecera_cliente()
     p, pe, etapas_id = datos_cliente()
