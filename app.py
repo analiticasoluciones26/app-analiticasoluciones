@@ -763,7 +763,7 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
         except Exception as e:  # noqa: BLE001
             return False, f"No se pudo escribir en Google Sheets ({pestana}): {e}"
 
-    return False, "No hay webhook ni credencial de Google Sheets configurada en secrets."
+    return false,
 
 
 def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]:
