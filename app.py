@@ -442,6 +442,15 @@ def limpio(x):
     return x
 
 
+def _a_texto(valor) -> str:
+    v = limpio(valor)
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
 def clp(n) -> str:
     n = limpio(n)
     if n is None:
@@ -524,20 +533,20 @@ def render_logo_centrado(width: int = 112):
 
 
 def norm_rut(s: str | None) -> str:
-    raw = re.sub(r"[^0-9kK]", "", (s or "").strip().upper())
+    raw = re.sub(r"[^0-9kK]", "", _a_texto(s).upper())
     if len(raw) < 2:
-        return (s or "").strip()
+        return _a_texto(s)
     cuerpo, dv = raw[:-1], raw[-1]
     cuerpo_fmt = f"{int(cuerpo):,}".replace(",", ".")
     return f"{cuerpo_fmt}-{dv}"
 
 
 def limpia_rut_admin(s: str | None) -> str:
-    return re.sub(r"[^0-9kK]", "", (s or "").strip().upper())
+    return re.sub(r"[^0-9kK]", "", _a_texto(s).upper())
 
 
 def parsear_rut_chileno(rut_raw: str | None) -> str | None:
-    limpio_rut = re.sub(r"[^0-9kK]", "", (rut_raw or "").strip().upper())
+    limpio_rut = re.sub(r"[^0-9kK]", "", _a_texto(rut_raw).upper())
     if len(limpio_rut) < 8 or len(limpio_rut) > 10:
         return None
     cuerpo, dv = limpio_rut[:-1], limpio_rut[-1]
@@ -547,7 +556,7 @@ def parsear_rut_chileno(rut_raw: str | None) -> str | None:
 
 
 def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
-    txt = (s or "").strip().upper()
+    txt = _a_texto(s).upper()
     if not re.fullmatch(r"\d{1,3}(?:\.\d{3}){2}-[0-9K]", txt):
         return None
     cuerpo, dv = txt.split("-", 1)
@@ -556,8 +565,10 @@ def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
     return f"{cuerpo_fmt}-{dv}"
 
 
-def limpia_rut_cmp(s: str | None) -> str:
-    txt = (s or "").strip().upper()
+def limpia_rut_cmp(s) -> str:
+    txt = _a_texto(s).upper()
+    if not txt or txt in ("NAN", "NONE", "<NA>"):
+        return ""
     if "-" in txt:
         cuerpo_parte, dv_parte = txt.split("-", 1)
         cuerpo_num = re.sub(r"\D", "", cuerpo_parte)
@@ -566,8 +577,15 @@ def limpia_rut_cmp(s: str | None) -> str:
     return re.sub(r"[^0-9K]", "", txt)
 
 
+def _clave_sync(r: dict) -> str:
+    tipo_s = _a_texto(r.get("tipo_registro")).lower()
+    rut_s = limpia_rut_cmp(r.get("rut"))
+    nom_s = _a_texto(r.get("nombre")).lower()
+    return f"{tipo_s}|{rut_s}|{nom_s}"
+
+
 def norm_estado(v) -> str:
-    s = (limpio(v) or "").strip().lower()
+    s = _a_texto(v).lower()
     if s in ("terminado", "terminada", "finalizado", "completado", "entregado", "desplegado", "desplegada"):
         return ESTADO_TERMINADO
     if s in ("activo", "activa", "en curso", "iniciado"):
@@ -576,7 +594,7 @@ def norm_estado(v) -> str:
 
 
 def es_tipo(valor, prefijo: str) -> bool:
-    return (limpio(valor) or "").strip().lower().startswith(prefijo)
+    return _a_texto(valor).lower().startswith(prefijo)
 
 
 @st.cache_resource(show_spinner=False)
@@ -729,7 +747,7 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
             if not headers:
                 headers = list(fila.keys())
                 ws.append_row(headers)
-            row_vals = [str(fila.get(h, "") if fila.get(h) is not None else "") for h in headers]
+            row_vals = [_a_texto(fila.get(h, "")) for h in headers]
             ws.append_row(row_vals)
             return True, f"Sincronizado con la planilla en la pestaña «{pestana}»."
         except Exception:  # noqa: BLE001
@@ -815,7 +833,7 @@ def _hora_sql(m: int) -> str:
 def calcular_puntaje_prioridad_proyecto(p: dict, fecha_ref: date | None = None) -> float:
     hoy = fecha_ref or hoy_agenda()
     prio_map = {"baja": 1, "media": 2, "alta": 3}
-    prio_val = prio_map.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 2)
+    prio_val = prio_map.get(_a_texto(p.get("prioridad_proyecto")).lower(), 2)
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
     freq_val = min(max(entero(p.get("frecuencia")) or 3, 1), 5)
     imp_val = min(max(entero(p.get("impacto")) or 3, 1), 5)
@@ -841,11 +859,11 @@ def peso_prioridad_urgencia(p: dict) -> int:
 
 
 def estimar_horas_requeridas_proyecto(p: dict, hoy: date | None = None) -> float:
-    tipo_txt = (limpio(p.get("tipo_proyecto")) or "otro").strip().lower()
+    tipo_txt = (_a_texto(p.get("tipo_proyecto")) or "otro").lower()
     base = HORAS_BASE_POR_TIPO.get(tipo_txt, 14.0)
 
     prio_map = {"baja": 1, "media": 2, "alta": 3}
-    prio_val = prio_map.get((limpio(p.get("prioridad_proyecto")) or "").strip().lower(), 2)
+    prio_val = prio_map.get(_a_texto(p.get("prioridad_proyecto")).lower(), 2)
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
     freq_val = min(max(entero(p.get("frecuencia")) or 3, 1), 5)
     imp_val = min(max(entero(p.get("impacto")) or 3, 1), 5)
@@ -870,7 +888,7 @@ def estimar_horas_requeridas_proyecto(p: dict, hoy: date | None = None) -> float
 def duracion_bloque_minutos_proyecto(p: dict, minutos_restantes: int) -> int:
     if minutos_restantes <= 0:
         return 0
-    prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
+    prio_str = (_a_texto(p.get("prioridad_proyecto")) or "Media").lower()
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
 
     if prio_str == "alta" or urg_val >= 4:
@@ -887,7 +905,7 @@ def duracion_bloque_minutos_proyecto(p: dict, minutos_restantes: int) -> int:
 
 def sesiones_semanales_proyecto(p: dict, hoy: date | None = None) -> int:
     base_freq = min(max(entero(p.get("frecuencia")) or 2, 1), 3)
-    prio_str = (limpio(p.get("prioridad_proyecto")) or "Media").strip().lower()
+    prio_str = (_a_texto(p.get("prioridad_proyecto")) or "Media").lower()
     urg_val = min(max(entero(p.get("urgencia")) or 3, 1), 5)
 
     bonus_prio = {"baja": 0, "media": 0, "alta": 1}.get(prio_str, 0)
@@ -983,7 +1001,7 @@ def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesion
                 marcar(d, a, z)
 
     for s in sesiones:
-        if (limpio(s.get("estado_sesion")) or "programada") not in ESTADOS_SESION_OCUPAN:
+        if (_a_texto(s.get("estado_sesion")) or "programada") not in ESTADOS_SESION_OCUPAN:
             continue
         d, a, z = _fecha_ag(s.get("fecha_sesion")), _min_ag(s.get("hora_inicio")), _min_ag(s.get("hora_fin"))
         if d and desde <= d <= hasta and a is not None and z is not None:
@@ -1079,7 +1097,7 @@ def agendar_proyectos(ids: list[int]):
             return None
         agendables, sin_fecha = [], []
         for p in _leer("proyecto", "id_proyecto", ids):
-            raw = (limpio(p.get("estado_proyecto")) or "").strip().lower()
+            raw = _a_texto(p.get("estado_proyecto")).lower()
             idp_actual = entero(p.get("id_proyecto"))
             if raw == "cancelado" or norm_estado(raw) == ESTADO_TERMINADO:
                 if idp_actual is not None:
@@ -1181,7 +1199,7 @@ def reagendar_por_bloqueo(
 
     afectadas = []
     for s in sesiones_candidatas:
-        if (limpio(s.get("estado_sesion")) or "programada") != "programada":
+        if (_a_texto(s.get("estado_sesion")) or "programada") != "programada":
             continue
         f_s = _fecha_ag(s.get("fecha_sesion"))
         sa = _min_ag(s.get("hora_inicio"))
@@ -1389,7 +1407,7 @@ def proyectos_df() -> pd.DataFrame:
         emp = limpio(r.get("nombre_empresa"))
         nombres[idc] = emp or limpio(r.get("nombre_cliente")) or f"Cliente {idc}"
         tipos[idc] = "Empresa" if emp else "Particular"
-        ruts[idc] = limpio(r.get("rut")) or ""
+        ruts[idc] = _a_texto(r.get("rut"))
 
     p["id_cliente_i"] = p["id_cliente"].map(entero)
     p["cliente"] = p["id_cliente_i"].map(nombres).fillna("Proyecto personal")
@@ -1486,8 +1504,8 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
         d_fin = bf.date() if not pd.isna(bf) else d_ini
         cur = max(mes_ini, d_ini)
         fin = min(mes_fin, d_fin)
-        tipo_b = (limpio(b.get("tipo")) or "Bloqueo").capitalize()
-        mot_b = limpio(b.get("motivo")) or ""
+        tipo_b = (_a_texto(b.get("tipo")) or "Bloqueo").capitalize()
+        mot_b = _a_texto(b.get("motivo"))
         while cur <= fin:
             filas.append({
                 "fecha": pd.Timestamp(cur),
@@ -1512,7 +1530,7 @@ def eventos_calendario_df(anio: int, mes: int) -> pd.DataFrame:
             )
 
     for s in sesiones_mes(anio, mes):
-        est_s = (limpio(s.get("estado_sesion")) or "programada").strip().lower()
+        est_s = _a_texto(s.get("estado_sesion")).lower() or "programada"
         if est_s == "cancelada":
             continue
         idp = entero(s.get("id_proyecto"))
@@ -2089,11 +2107,11 @@ def selectbox_op(label, clave, opciones, placeholder, formato=None, disabled=Fal
 
 
 def valida_correo(s: str) -> bool:
-    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", (s or "").strip()))
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", _a_texto(s)))
 
 
 def valida_telefono(s: str) -> bool:
-    d = re.sub(r"\D", "", s or "")
+    d = re.sub(r"\D", "", _a_texto(s))
     return 8 <= len(d) <= 12
 
 
@@ -2101,7 +2119,7 @@ def valida_telefono(s: str) -> bool:
 #  SESIÓN
 # ══════════════════════════════════════════════════════════════════════
 def resolver_correo_admin(identificador: str) -> tuple[str | None, dict]:
-    txt = (identificador or "").strip()
+    txt = _a_texto(identificador)
     if "@" in txt:
         mail = txt.lower()
     else:
@@ -2113,7 +2131,7 @@ def resolver_correo_admin(identificador: str) -> tuple[str | None, dict]:
             for r in adm_rows:
                 r_rut = limpia_rut_admin(r.get("rut"))
                 if r_rut and r_rut == rut_cmp:
-                    mail = (r.get("correo") or "").strip().lower()
+                    mail = _a_texto(r.get("correo")).lower() or None
                     break
         except Exception:  # noqa: BLE001
             pass
@@ -2381,7 +2399,7 @@ def lista_proyectos(df: pd.DataFrame):
 def pg_dashboard():
     p = proyectos_df()
     u_adm = ss.get("usuario") or {}
-    primer_nombre = (limpio(u_adm.get("nombre")) or "Jorge").strip().split(" ")[0] or "Jorge"
+    primer_nombre = (_a_texto(u_adm.get("nombre")) or "Jorge").split(" ")[0] or "Jorge"
 
     c1, c2 = st.columns([6, 1.6], vertical_alignment="center")
     with c1:
@@ -2696,13 +2714,13 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
         filas.append({
             "tipo_registro": "cliente",
             "id_registro": entero(r.get("id_cliente")),
-            "rut": limpio(r.get("rut")) or "",
-            "nombre": limpio(r.get("nombre_cliente")) or "",
-            "empresa": limpio(r.get("nombre_empresa")) or "",
-            "correo": limpio(r.get("correo_cliente")) or "",
-            "telefono": limpio(r.get("telefono_cliente")) or "",
-            "region": limpio(r.get("region_cliente")) or "",
-            "comuna": limpio(r.get("comuna_cliente")) or "",
+            "rut": _a_texto(r.get("rut")),
+            "nombre": _a_texto(r.get("nombre_cliente")),
+            "empresa": _a_texto(r.get("nombre_empresa")),
+            "correo": _a_texto(r.get("correo_cliente")),
+            "telefono": _a_texto(r.get("telefono_cliente")),
+            "region": _a_texto(r.get("region_cliente")),
+            "comuna": _a_texto(r.get("comuna_cliente")),
             "objetivo": "",
             "tipo_proyecto": "",
             "prioridad_proyecto": "",
@@ -2721,15 +2739,15 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
             "tipo_registro": "proyecto",
             "id_registro": entero(r.get("id_proyecto")),
             "rut": "",
-            "nombre": limpio(r.get("nombre_proyecto")) or "",
+            "nombre": _a_texto(r.get("nombre_proyecto")),
             "empresa": "",
             "correo": "",
             "telefono": "",
             "region": "",
             "comuna": "",
-            "objetivo": limpio(r.get("objetivo")) or "",
-            "tipo_proyecto": limpio(r.get("tipo_proyecto")) or "",
-            "prioridad_proyecto": limpio(r.get("prioridad_proyecto")) or "",
+            "objetivo": _a_texto(r.get("objetivo")),
+            "tipo_proyecto": _a_texto(r.get("tipo_proyecto")),
+            "prioridad_proyecto": _a_texto(r.get("prioridad_proyecto")),
             "frecuencia": entero(r.get("frecuencia")) or "",
             "urgencia": entero(r.get("urgencia")) or "",
             "estado_proyecto": norm_estado(r.get("estado_proyecto")),
@@ -2737,7 +2755,7 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
             "fecha_termino_estimada": fecha_txt(r.get("fecha_termino_estimada")),
             "hora_inicio": "",
             "hora_fin": "",
-            "presupuesto": limpio(r.get("presupuesto")) or "",
+            "presupuesto": _a_texto(r.get("presupuesto")),
         })
 
     tut = consulta("tutoria")
@@ -2750,7 +2768,7 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
                 "tipo_registro": "tutoria",
                 "id_registro": idt,
                 "rut": "",
-                "nombre": limpio(r.get("nombre")) or "",
+                "nombre": _a_texto(r.get("nombre")),
                 "empresa": "",
                 "correo": "",
                 "telefono": "",
@@ -2776,7 +2794,7 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
                     "tipo_registro": "tutoria",
                     "id_registro": idt,
                     "rut": "",
-                    "nombre": f"{limpio(r.get('nombre')) or 'Tutoría'} ({dia_lbl})".strip(),
+                    "nombre": f"{_a_texto(r.get('nombre')) or 'Tutoría'} ({dia_lbl})".strip(),
                     "empresa": "",
                     "correo": "",
                     "telefono": "",
@@ -2800,14 +2818,14 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
             "tipo_registro": "bloqueo_horario",
             "id_registro": entero(r.get("id_bloqueo")),
             "rut": "",
-            "nombre": limpio(r.get("motivo")) or (limpio(r.get("tipo")) or "Bloqueo"),
+            "nombre": _a_texto(r.get("motivo")) or (_a_texto(r.get("tipo")) or "Bloqueo"),
             "empresa": "",
             "correo": "",
             "telefono": "",
             "region": "",
             "comuna": "",
             "objetivo": "",
-            "tipo_proyecto": limpio(r.get("tipo")) or "",
+            "tipo_proyecto": _a_texto(r.get("tipo")),
             "prioridad_proyecto": "",
             "frecuencia": "",
             "urgencia": "",
@@ -2837,11 +2855,11 @@ def _leer_sheets_consolidado_seguro() -> tuple[pd.DataFrame, list[str]]:
             continue
         df_p.columns = [str(c).strip().lower() for c in df_p.columns]
         for _, fila in df_p.iterrows():
-            tipo_reg = str(fila.get("tipo_registro", "")).strip().lower()
-            rut_val = str(fila.get("rut") or fila.get("rut_cliente") or "").strip()
-            nom_val = str(fila.get("nombre") or fila.get("nombre_cliente") or fila.get("nombre_proyecto") or "").strip()
+            tipo_reg = _a_texto(fila.get("tipo_registro")).lower()
+            rut_val = _a_texto(fila.get("rut") or fila.get("rut_cliente"))
+            nom_val = _a_texto(fila.get("nombre") or fila.get("nombre_cliente") or fila.get("nombre_proyecto"))
             if not tipo_reg:
-                if nom_val and ("nombre_proyecto" in df_p.columns or str(fila.get("tipo_proyecto", "")).strip() != ""):
+                if nom_val and ("nombre_proyecto" in df_p.columns or _a_texto(fila.get("tipo_proyecto")) != ""):
                     tipo_reg = "proyecto"
                 elif rut_val or nom_val:
                     tipo_reg = "cliente"
@@ -2852,22 +2870,22 @@ def _leer_sheets_consolidado_seguro() -> tuple[pd.DataFrame, list[str]]:
                 "id_registro": entero(fila.get("id_registro") or fila.get("id_cliente") or fila.get("id_proyecto")),
                 "rut": parsear_rut_chileno(rut_val) or rut_val,
                 "nombre": nom_val,
-                "empresa": str(fila.get("empresa") or fila.get("nombre_empresa") or "").strip(),
-                "correo": str(fila.get("correo") or fila.get("correo_cliente") or "").strip(),
-                "telefono": str(fila.get("telefono") or fila.get("telefono_cliente") or "").strip(),
-                "region": str(fila.get("region") or fila.get("region_cliente") or "").strip(),
-                "comuna": str(fila.get("comuna") or fila.get("comuna_cliente") or "").strip(),
-                "objetivo": str(fila.get("objetivo") or "").strip(),
-                "tipo_proyecto": str(fila.get("tipo_proyecto") or "").strip(),
-                "prioridad_proyecto": str(fila.get("prioridad_proyecto") or fila.get("prioridad") or "").strip(),
+                "empresa": _a_texto(fila.get("empresa") or fila.get("nombre_empresa")),
+                "correo": _a_texto(fila.get("correo") or fila.get("correo_cliente")),
+                "telefono": _a_texto(fila.get("telefono") or fila.get("telefono_cliente")),
+                "region": _a_texto(fila.get("region") or fila.get("region_cliente")),
+                "comuna": _a_texto(fila.get("comuna") or fila.get("comuna_cliente")),
+                "objetivo": _a_texto(fila.get("objetivo")),
+                "tipo_proyecto": _a_texto(fila.get("tipo_proyecto")),
+                "prioridad_proyecto": _a_texto(fila.get("prioridad_proyecto") or fila.get("prioridad")),
                 "frecuencia": entero(fila.get("frecuencia")) or "",
                 "urgencia": entero(fila.get("urgencia")) or "",
-                "estado_proyecto": str(fila.get("estado_proyecto") or fila.get("estado") or "").strip(),
-                "fecha_inicio": str(fila.get("fecha_inicio") or "").strip(),
-                "fecha_termino_estimada": str(fila.get("fecha_termino_estimada") or fila.get("fecha_fin") or "").strip(),
-                "hora_inicio": str(fila.get("hora_inicio") or "").strip(),
-                "hora_fin": str(fila.get("hora_fin") or "").strip(),
-                "presupuesto": str(fila.get("presupuesto") or "").strip(),
+                "estado_proyecto": _a_texto(fila.get("estado_proyecto") or fila.get("estado")),
+                "fecha_inicio": _a_texto(fila.get("fecha_inicio")),
+                "fecha_termino_estimada": _a_texto(fila.get("fecha_termino_estimada") or fila.get("fecha_fin")),
+                "hora_inicio": _a_texto(fila.get("hora_inicio")),
+                "hora_fin": _a_texto(fila.get("hora_fin")),
+                "presupuesto": _a_texto(fila.get("presupuesto")),
             })
     return _normalizar_df_consolidado(pd.DataFrame(filas_sheets) if filas_sheets else None), avisos
 
@@ -2881,9 +2899,9 @@ def unir_bd_y_planilla(df_bd: pd.DataFrame, df_sheets: pd.DataFrame) -> pd.DataF
     combinado = pd.concat([bd_limpio, sheets_limpio], ignore_index=True)
 
     def _clave_fila(r: pd.Series) -> str:
-        t = str(limpio(r.get("tipo_registro")) or "").strip().lower()
-        rut_k = limpia_rut_cmp(limpio(r.get("rut")))
-        nom_k = str(limpio(r.get("nombre")) or "").strip().lower()
+        t = _a_texto(r.get("tipo_registro")).lower()
+        rut_k = limpia_rut_cmp(r.get("rut"))
+        nom_k = _a_texto(r.get("nombre")).lower()
         idr = entero(r.get("id_registro"))
         if t == "cliente" and rut_k:
             return f"cliente|rut:{rut_k}"
@@ -2917,7 +2935,7 @@ def planilla_completa_excel() -> bytes:
     return buf.getvalue()
 
 
-def _buscar_id_cliente_por_rut(rut_valor: str | None, cache_rut: dict[str, int]) -> int | None:
+def _buscar_id_cliente_por_rut(rut_valor, cache_rut: dict[str, int]) -> int | None:
     rut_key = limpia_rut_cmp(rut_valor)
     if not rut_key:
         return None
@@ -2957,30 +2975,30 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
     ids_agendar: list[int] = []
 
     for idx, fila in df.iterrows():
-        tipo_reg = str(fila.get("tipo_registro", "")).strip().lower()
-        rut_col = str(fila.get("rut") or fila.get("rut_cliente") or "").strip()
-        nom_proy_col = str(fila.get("nombre_proyecto") or "").strip()
-        nom_col = str(fila.get("nombre") or "").strip()
+        tipo_reg = _a_texto(fila.get("tipo_registro")).lower()
+        rut_col = _a_texto(fila.get("rut") or fila.get("rut_cliente"))
+        nom_proy_col = _a_texto(fila.get("nombre_proyecto"))
+        nom_col = _a_texto(fila.get("nombre"))
 
         es_cli = (
             tipo_reg == "cliente"
-            or (not tipo_reg and rut_col != "" and not nom_proy_col and str(fila.get("tipo_proyecto", "")).strip() == "")
+            or (not tipo_reg and rut_col != "" and not nom_proy_col and _a_texto(fila.get("tipo_proyecto")) == "")
         )
         es_proy = (
             tipo_reg == "proyecto"
-            or (not tipo_reg and (nom_proy_col != "" or str(fila.get("tipo_proyecto", "")).strip() != ""))
+            or (not tipo_reg and (nom_proy_col != "" or _a_texto(fila.get("tipo_proyecto")) != ""))
         )
 
         if not es_cli and not es_proy:
             continue
 
         if es_cli:
-            nombre = str(fila.get("nombre_cliente") or nom_col).strip()
-            correo = str(fila.get("correo_cliente") or fila.get("correo") or "").strip()
-            empresa = str(fila.get("nombre_empresa") or fila.get("empresa") or "").strip() or None
-            tel = str(fila.get("telefono_cliente") or fila.get("telefono") or "").strip() or None
-            region = str(fila.get("region_cliente") or fila.get("region") or "").strip() or None
-            comuna = str(fila.get("comuna_cliente") or fila.get("comuna") or "").strip() or None
+            nombre = _a_texto(fila.get("nombre_cliente") or nom_col)
+            correo = _a_texto(fila.get("correo_cliente") or fila.get("correo"))
+            empresa = _a_texto(fila.get("nombre_empresa") or fila.get("empresa")) or None
+            tel = _a_texto(fila.get("telefono_cliente") or fila.get("telefono")) or None
+            region = _a_texto(fila.get("region_cliente") or fila.get("region")) or None
+            comuna = _a_texto(fila.get("comuna_cliente") or fila.get("comuna")) or None
 
             rut_formateado = parsear_rut_chileno(rut_col)
             if not rut_formateado or not nombre:
@@ -3012,14 +3030,14 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
 
         elif es_proy:
             nom = (nom_proy_col or nom_col).strip()
-            obj = str(fila.get("objetivo") or nom).strip()
-            tipo = str(fila.get("tipo_proyecto") or "").strip() or TIPOS_PROYECTO[0]
-            prio = str(fila.get("prioridad_proyecto") or fila.get("prioridad") or "Media").strip()
+            obj = _a_texto(fila.get("objetivo")) or nom
+            tipo = _a_texto(fila.get("tipo_proyecto")) or TIPOS_PROYECTO[0]
+            prio = _a_texto(fila.get("prioridad_proyecto") or fila.get("prioridad")) or "Media"
             freq_val = entero(fila.get("frecuencia")) or 2
             urg_val = entero(fila.get("urgencia")) or 3
             fact_val = entero(fila.get("factibilidad") or fila.get("facilidada"))
             est = norm_estado(fila.get("estado_proyecto") or fila.get("estado") or ESTADO_POR_INICIAR)
-            fini_raw = str(fila.get("fecha_inicio") or "").strip()
+            fini_raw = _a_texto(fila.get("fecha_inicio"))
             fini_dt = pd.to_datetime(fini_raw, dayfirst=True, errors="coerce") if fini_raw else pd.Timestamp(hoy_agenda())
             if pd.isna(fini_dt):
                 fini_dt = pd.Timestamp(hoy_agenda())
@@ -3028,12 +3046,12 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
                 errores.append(f"[{origen_nombre}] Fila {idx + 2}: nombre de proyecto vacío.")
                 continue
 
-            rut_proy_raw = str(fila.get("rut_cliente") or fila.get("rut") or "").strip()
+            rut_proy_raw = _a_texto(fila.get("rut_cliente") or fila.get("rut"))
             idc_proy = _buscar_id_cliente_por_rut(rut_proy_raw, rut_a_id_cliente)
 
-            fterm_raw = str(fila.get("fecha_termino_estimada") or fila.get("fecha_fin") or "").strip()
+            fterm_raw = _a_texto(fila.get("fecha_termino_estimada") or fila.get("fecha_fin"))
             fterm_dt = pd.to_datetime(fterm_raw, dayfirst=True, errors="coerce") if fterm_raw else pd.NaT
-            pres_raw = str(fila.get("presupuesto") or "").strip()
+            pres_raw = _a_texto(fila.get("presupuesto"))
             pres_val, _ = parsear_presupuesto(pres_raw) if pres_raw else (None, None)
 
             payload = {
@@ -3097,27 +3115,18 @@ def sincronizar_planilla_general_sheets():
 
     invalidar()
 
-    # Exporta a Google Sheets los registros de la BD que aún no figuren en la hoja
     df_bd_actual = construir_dataframe_planilla_bd()
     df_sh_actual, _ = _leer_sheets_consolidado_seguro()
     claves_sh = set()
     if not df_sh_actual.empty:
         for _, r in df_sh_actual.iterrows():
-            claves_sh.add(
-                f"{str(r.get('tipo_registro') or '').strip().lower()}|"
-                f"{limpia_rut_cmp(r.get('rut'))}|"
-                f"{str(r.get('nombre') or '').strip().lower()}"
-            )
+            claves_sh.add(_clave_sync(r.to_dict()))
 
     exportados_sheets = 0
     for _, r in df_bd_actual.iterrows():
-        c_bd = (
-            f"{str(r.get('tipo_registro') or '').strip().lower()}|"
-            f"{limpia_rut_cmp(r.get('rut'))}|"
-            f"{str(r.get('nombre') or '').strip().lower()}"
-        )
-        if c_bd not in claves_sh:
-            ok_e, _ = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, r.to_dict())
+        fila_dict = r.to_dict()
+        if _clave_sync(fila_dict) not in claves_sh:
+            ok_e, _ = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
             if ok_e:
                 exportados_sheets += 1
 
@@ -3266,7 +3275,7 @@ def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
     siguiente_orden = max_comp + 1 if max_comp < len(ETAPAS_PROYECTO) else None
 
     pendientes_noms = [nom for ord_i, nom in ETAPAS_PROYECTO if ord_i not in completadas]
-    prio_txt = f"Prioridad {str(limpio(r.get('prioridad_proyecto')) or 'media').lower()}"
+    prio_txt = f"Prioridad {(_a_texto(r.get('prioridad_proyecto')) or 'media').lower()}"
     if siguiente_orden and siguiente_orden <= len(ETAPAS_PROYECTO):
         curr_nom = dict(ETAPAS_PROYECTO)[siguiente_orden]
         resto = [nom for ord_i, nom in ETAPAS_PROYECTO if ord_i > siguiente_orden]
@@ -3770,7 +3779,7 @@ def lista_bloqueos_html(blq_df: pd.DataFrame):
         '</div>'
     )
     for r in blq_df.sort_values("fecha_inicio", ascending=False, na_position="last").to_dict("records"):
-        tipo_raw = (limpio(r.get("tipo")) or "Personal").strip().capitalize()
+        tipo_raw = (_a_texto(r.get("tipo")) or "Personal").capitalize()
         badge_cls = "b-alta" if tipo_raw.lower() == "vacaciones" else ("b-media" if tipo_raw.lower() == "ocupado" else "b-per")
         motivo = limpio(r.get("motivo")) or "Sin motivo especificado"
         f_ini = fecha_txt(r.get("fecha_inicio"))
@@ -3897,8 +3906,8 @@ def pg_personal():
     with st.container(key="panel_pers_cuenta"):
         panel_cab("Datos de contacto y contraseña", "Actualiza tu correo electrónico, teléfono o contraseña de acceso.")
         ca, cb = st.columns(2)
-        adm_correo_new = ca.text_input("Correo electrónico *", value=u_adm.get("correo", ""), key="adm_pf_correo")
-        adm_tel_new = cb.text_input("Teléfono", value=u_adm.get("telefono", ""), key="adm_pf_tel", placeholder="+56 9 1234 5678")
+        adm_correo_new = ca.text_input("Correo electrónico *", value=_a_texto(u_adm.get("correo")), key="adm_pf_correo")
+        adm_tel_new = cb.text_input("Teléfono", value=_a_texto(u_adm.get("telefono")), key="adm_pf_tel", placeholder="+56 9 1234 5678")
         if st.button("Actualizar datos de contacto", type="primary", icon=":material/save:", key="btn_adm_datos"):
             if not valida_correo(adm_correo_new):
                 st.error("Ingresa un correo electrónico válido.")
@@ -3913,7 +3922,7 @@ def pg_personal():
                     }
                     if id_adm is not None:
                         sb().table("administrador").update(cambios_adm).eq("id_admin", id_adm).execute()
-                    if adm_correo_new.strip().lower() != (u_adm.get("correo") or "").strip().lower():
+                    if adm_correo_new.strip().lower() != _a_texto(u_adm.get("correo")).lower():
                         try:
                             sb().auth.update_user({"email": adm_correo_new.strip()})
                         except Exception:  # noqa: BLE001
@@ -4323,7 +4332,7 @@ def enviar_mensaje_contacto(
 def pg_cliente_inicio():
     u = cabecera_cliente()
     p, pe, etapas_id = datos_cliente()
-    nombre = (limpio(u.get("nombre_cliente")) or "").split(" ")[0]
+    nombre = (_a_texto(u.get("nombre_cliente"))).split(" ")[0]
     encabezado(f"Hola, {nombre}" if nombre else "Hola", "Aquí puedes consultar tus proyectos y avances.")
 
     n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
@@ -4393,8 +4402,8 @@ def pg_cliente_inicio():
             "Envía un mensaje directo al administrador sobre tu cuenta o proyecto.",
         )
         opts_proy = {entero(r["id_proyecto"]): limpio(r["nombre_proyecto"]) for r in p.to_dict("records") if entero(r["id_proyecto"]) is not None}
-        nombre_default = (limpio(u.get("nombre_cliente")) or "").strip()
-        correo_default = (limpio(u.get("correo_cliente")) or "").strip()
+        nombre_default = _a_texto(u.get("nombre_cliente"))
+        correo_default = _a_texto(u.get("correo_cliente"))
 
         with st.form("contacto", clear_on_submit=True):
             c_n, c_c = st.columns(2)
@@ -4573,3 +4582,6 @@ elif pantalla in PAGINAS_ADMIN:
 elif pantalla in PAGINAS_CLIENTE:
     avisos_db()
     (pg_cliente_inicio if pantalla == "cliente_inicio" else pg_cliente_perfil)()
+else:
+    ss["pantalla"] = "inicio"
+    pg_inicio()
