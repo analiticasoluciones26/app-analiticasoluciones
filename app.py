@@ -315,6 +315,16 @@ COLUMNAS_CONSOLIDADAS = [
     "presupuesto",
 ]
 
+PESTANAS_SHEETS = (
+    "planilla",
+    "Tabla_cliente",
+    "clientes",
+    "cliente",
+    "Tabla_proyecto",
+    "proyectos",
+    "proyecto",
+)
+
 # ══════════════════════════════════════════════════════════════════════
 #  PÁGINA + BLOQUEO DE TRADUCCIÓN AUTOMÁTICA DEL NAVEGADOR
 # ══════════════════════════════════════════════════════════════════════
@@ -763,9 +773,9 @@ def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]
         tipo_plantilla=pestana,
         estado_carga="completada" if ok else "pendiente",
         filas_total=1,
-        errores=[] if ok else [msg],
+        errores=[] if ok else [str(msg)],
     )
-    return ok, msg
+    return ok, str(msg)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -2847,7 +2857,7 @@ def construir_dataframe_planilla_bd() -> pd.DataFrame:
 def _leer_sheets_consolidado_seguro() -> tuple[pd.DataFrame, list[str]]:
     filas_sheets: list[dict] = []
     avisos: list[str] = []
-    for pestana in (PLANILLA_GENERAL_SHEET, "clientes", "proyecto "):
+    for pestana in PESTANAS_SHEETS:
         try:
             df_p = leer_pestana_sheets(pestana)
         except Exception as e:  # noqa: BLE001
@@ -2980,22 +2990,31 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
         tipo_reg = _a_texto(fila.get("tipo_registro")).lower()
         rut_col = _a_texto(fila.get("rut") or fila.get("rut_cliente"))
         nom_proy_col = _a_texto(fila.get("nombre_proyecto"))
+        nom_cli_col = _a_texto(fila.get("nombre_cliente"))
         nom_col = _a_texto(fila.get("nombre"))
+        tipo_proy_col = _a_texto(fila.get("tipo_proyecto"))
 
-        es_cli = (
-            tipo_reg == "cliente"
-            or (not tipo_reg and rut_col != "" and not nom_proy_col and _a_texto(fila.get("tipo_proyecto")) == "")
-        )
+        # Ignora filas fantasma de Google Sheets Tables que solo tienen desplegables vacíos
+        if not rut_col and not nom_col and not nom_proy_col and not nom_cli_col and not tipo_proy_col:
+            continue
+
         es_proy = (
             tipo_reg == "proyecto"
-            or (not tipo_reg and (nom_proy_col != "" or _a_texto(fila.get("tipo_proyecto")) != ""))
+            or (not tipo_reg and (nom_proy_col != "" or tipo_proy_col != ""))
+        )
+        es_cli = (
+            not es_proy
+            and (
+                tipo_reg == "cliente"
+                or (not tipo_reg and (rut_col != "" or nom_cli_col != "" or nom_col != ""))
+            )
         )
 
         if not es_cli and not es_proy:
             continue
 
         if es_cli:
-            nombre = _a_texto(fila.get("nombre_cliente") or nom_col)
+            nombre = _a_texto(nom_cli_col or nom_col)
             correo = _a_texto(fila.get("correo_cliente") or fila.get("correo"))
             empresa = _a_texto(fila.get("nombre_empresa") or fila.get("empresa")) or None
             tel = _a_texto(fila.get("telefono_cliente") or fila.get("telefono")) or None
@@ -3033,7 +3052,7 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
         elif es_proy:
             nom = (nom_proy_col or nom_col).strip()
             obj = _a_texto(fila.get("objetivo")) or nom
-            tipo = _a_texto(fila.get("tipo_proyecto")) or TIPOS_PROYECTO[0]
+            tipo = tipo_proy_col or TIPOS_PROYECTO[0]
             prio = _a_texto(fila.get("prioridad_proyecto") or fila.get("prioridad")) or "Media"
             freq_val = entero(fila.get("frecuencia")) or 2
             urg_val = entero(fila.get("urgencia")) or 3
@@ -3092,113 +3111,86 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
 
 
 def sincronizar_planilla_general_sheets():
-  """Sincroniza bidireccionalmente Google Sheets <-> Supabase limpiando caché."""
-  ss.pop("_cache", None)
-  ss.pop("_errores_db", None)
-  invalidar()
+    """Sincroniza bidireccionalmente Google Sheets <-> Supabase limpiando caché."""
+    ss.pop("_cache", None)
+    ss.pop("_errores_db", None)
+    invalidar()
 
-  procesados_total = 0
-  errores_total: list[str] = []
-  avisos_sheets: list[str] = []
-  ids_agendar_total: list[int] = []
-  pestanas_leidas = 0
+    procesados_total = 0
+    errores_total: list[str] = []
+    avisos_sheets: list[str] = []
+    ids_agendar_total: list[int] = []
+    pestanas_leidas = 0
 
-  for pestana in (PLANILLA_GENERAL_SHEET, "clientes", "proyecto "):
-    try:
-      df_p = leer_pestana_sheets(pestana)
-      pestanas_leidas += 1
-    except Exception as e:  # noqa: BLE001
-      errores_total.append(f"[{pestana.strip()}] Lectura omitida: {e}")
-      continue
-    if df_p.empty:
-      continue
-    p_cnt, p_err, p_ids = _importar_dataframe_a_bd(df_p, pestana.strip())
-    procesados_total += p_cnt
-    errores_total.extend(p_err)
-    ids_agendar_total.extend(p_ids)
+    for pestana in PESTANAS_SHEETS:
+        try:
+            df_p = leer_pestana_sheets(pestana)
+            pestanas_leidas += 1
+        except Exception as e:  # noqa: BLE001
+            errores_total.append(f"[{pestana.strip()}] Lectura omitida: {e}")
+            continue
+        if df_p.empty:
+            continue
+        p_cnt, p_err, p_ids = _importar_dataframe_a_bd(df_p, pestana.strip())
+        procesados_total += p_cnt
+        errores_total.extend(p_err)
+        ids_agendar_total.extend(p_ids)
 
-  if ids_agendar_total:
-    agendar_proyectos(sorted(set(ids_agendar_total)))
+    if ids_agendar_total:
+        agendar_proyectos(sorted(set(ids_agendar_total)))
 
-  ss.pop("_cache", None)
-  invalidar()
+    ss.pop("_cache", None)
+    invalidar()
 
-  # Exporta a Google Sheets los registros de la BD que aún no figuren en la hoja
-  df_bd_actual = construir_dataframe_planilla_bd()
-  df_sh_actual, _ = _leer_sheets_consolidado_seguro()
-  claves_sh = set()
-  if not df_sh_actual.empty:
-    for _, r in df_sh_actual.iterrows():
-      claves_sh.add(_clave_sync(r.to_dict()))
+    # Exporta a Google Sheets los registros de la BD que aún no figuren en la hoja
+    df_bd_actual = construir_dataframe_planilla_bd()
+    df_sh_actual, _ = _leer_sheets_consolidado_seguro()
+    claves_sh = set()
+    if not df_sh_actual.empty:
+        for _, r in df_sh_actual.iterrows():
+            claves_sh.add(_clave_sync(r.to_dict()))
 
-  exportados_sheets = 0
-  for _, r in df_bd_actual.iterrows():
-    fila_dict = r.to_dict()
-    if _clave_sync(fila_dict) not in claves_sh:
-      ok_e, msg_e = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
-      if ok_e:
-        exportados_sheets += 1
-      elif msg_e:
-        avisos_sheets.append(str(msg_e))
+    exportados_sheets = 0
+    for _, r in df_bd_actual.iterrows():
+        fila_dict = r.to_dict()
+        if _clave_sync(fila_dict) not in claves_sh:
+            ok_e, msg_e = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
+            if ok_e:
+                exportados_sheets += 1
+            elif msg_e:
+                avisos_sheets.append(str(msg_e))
 
-  registrar_carga_log(
-      nombre_archivo="sincronizacion_bidireccional_sheets",
-      tipo_plantilla="General",
-      estado_carga=(
-          "completada"
-          if not errores_total
-          else ("parcial" if procesados_total > 0 else "aviso")
-      ),
-      filas_total=procesados_total + exportados_sheets + len(errores_total),
-      errores=errores_total + avisos_sheets,
-  )
-
-  ss.pop("_cache", None)
-  invalidar()
-  msg_partes = []
-  if procesados_total > 0:
-    msg_partes.append(
-        f"{procesados_total} registro(s) cargados/actualizados en la base de"
-        " datos"
-    )
-  if exportados_sheets > 0:
-    msg_partes.append(
-        f"{exportados_sheets} registro(s) enviados a Google Sheets"
+    registrar_carga_log(
+        nombre_archivo="sincronizacion_bidireccional_sheets",
+        tipo_plantilla="General",
+        estado_carga="completada" if not errores_total else ("parcial" if procesados_total > 0 else "aviso"),
+        filas_total=procesados_total + exportados_sheets + len(errores_total),
+        errores=[str(x) for x in (errores_total + avisos_sheets)],
     )
 
-  if msg_partes:
-    st.success("Sincronización completa: " + " · ".join(msg_partes) + ".")
-  elif pestanas_leidas == 0:
-    st.info(
-        "No se pudo leer la hoja externa en este momento; se mantiene toda la"
-        " información consolidada de la base de datos."
-    )
-  else:
-    st.info(
-        "La base de datos y la planilla ya están alineadas con todos los"
-        " registros disponibles."
-    )
+    ss.pop("_cache", None)
+    invalidar()
+    msg_partes = []
+    if procesados_total > 0:
+        msg_partes.append(f"{procesados_total} registro(s) cargados/actualizados en la base de datos")
+    if exportados_sheets > 0:
+        msg_partes.append(f"{exportados_sheets} registro(s) enviados a Google Sheets")
 
-  if avisos_sheets:
-    avisos_unicos = list(
-        dict.fromkeys(
-            str(x).strip()
-            for x in avisos_sheets
-            if x is not None and str(x).strip()
-        )
-    )
-    if avisos_unicos:
-      st.warning("Detalle Google Sheets: " + " | ".join(avisos_unicos[:3]))
+    if msg_partes:
+        st.success("Sincronización completa: " + " · ".join(msg_partes) + ".")
+    elif pestanas_leidas == 0:
+        st.info("No se pudo leer la hoja externa en este momento; se mantiene toda la información consolidada de la base de datos.")
+    else:
+        st.info("La base de datos y la planilla ya están alineadas con todos los registros disponibles.")
 
-  if errores_total:
-    errores_limpios = [
-        str(x).strip() for x in errores_total if x is not None and str(x).strip()
-    ]
-    st.caption(
-        "Algunas filas fueron omitidas por formato incompleto sin interrumpir"
-        " el proceso: "
-        + " | ".join(errores_limpios[:5])
-    )
+    if avisos_sheets:
+        avisos_unicos = list(dict.fromkeys(str(x).strip() for x in avisos_sheets if x is not None and str(x).strip()))
+        if avisos_unicos:
+            st.warning("Detalle Google Sheets: " + " | ".join(avisos_unicos[:3]))
+
+    if errores_total:
+        errores_limpios = [str(x).strip() for x in errores_total if x is not None and str(x).strip()]
+        st.caption("Algunas filas fueron omitidas por formato incompleto sin interrumpir el proceso: " + " | ".join(errores_limpios[:5]))
 
 
 def pg_planillas():
@@ -4580,31 +4572,28 @@ def pg_cliente_perfil():
                 placeholder="Selecciona una comuna" if reg_pf else "Selecciona una región primero",
                 disabled=not bool(reg_pf),
             )
-
-        md('<div class="divisor"></div>')
-        h, b1 = st.columns([8, 2], vertical_alignment="center")
+        h, b1 = st.columns([8.2, 1.8], vertical_alignment="center")
         with h:
-            md('<div class="form-hint">Revisa la información antes de guardar los cambios.</div>')
+            md('<div class="form-hint">Los cambios se reflejan de inmediato en tu cuenta.</div>')
         with b1:
-            st.button("Guardar cambios", type="primary", icon=":material/check:", key="btn_guardar_pf",
+            st.button("Guardar cambios", type="primary", icon=":material/check:",
                       use_container_width=True, on_click=guardar_perfil)
     pie_admin()
 
 
 # ══════════════════════════════════════════════════════════════════════
-#  EJECUCIÓN
+#  ENRUTADOR PRINCIPAL
 # ══════════════════════════════════════════════════════════════════════
 st.markdown(CSS, unsafe_allow_html=True)
 desactivar_traduccion_navegador()
 
-p = ss["pantalla"]
-if p == "inicio":
-    pg_inicio()
-elif p in ("login_cliente", "login_admin"):
-    pg_login(p.split("_")[1])
-elif p in PAGINAS_ADMIN and ss.get("rol") == "admin":
+pantalla = ss["pantalla"]
+rol = ss["rol"]
+
+if rol == "admin" and ss.get("usuario"):
+    if pantalla not in PAGINAS_ADMIN:
+        pantalla = ss["pantalla"] = "dashboard"
     sidebar_admin()
-    avisos_db()
     {
         "dashboard": pg_dashboard,
         "registrar": pg_registrar,
@@ -4615,10 +4604,17 @@ elif p in PAGINAS_ADMIN and ss.get("rol") == "admin":
         "personal": pg_personal,
         "calendario": pg_calendario,
         "informes": pg_informes,
-    }[p]()
-elif p in PAGINAS_CLIENTE and ss.get("rol") == "cliente":
+    }[pantalla]()
     avisos_db()
-    (pg_cliente_inicio if p == "cliente_inicio" else pg_cliente_perfil)()
+elif rol == "cliente" and ss.get("usuario"):
+    if pantalla not in PAGINAS_CLIENTE:
+        pantalla = ss["pantalla"] = "cliente_inicio"
+    (pg_cliente_perfil if pantalla == "cliente_perfil" else pg_cliente_inicio)()
+    avisos_db()
 else:
-    ss["pantalla"] = "inicio"
-    pg_inicio()
+    if pantalla == "login_admin":
+        pg_login("admin")
+    elif pantalla == "login_cliente":
+        pg_login("cliente")
+    else:
+        pg_inicio()
