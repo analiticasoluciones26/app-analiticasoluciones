@@ -729,8 +729,8 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
             return True, f"Sincronizado con la planilla en la pestaña «{pestana}»." + (f" ({body.strip()})" if body.strip() else "")
-        except Exception:  # noqa: BLE001
-            return False, "El registro quedó guardado en el sistema, pero la planilla en línea se actualizará en la próxima sincronización."
+        except Exception as e:  # noqa: BLE001
+            return False, f"No se pudo escribir en Google Sheets ({pestana}): {e}"
 
     sa_raw = st.secrets.get("GOOGLE_SERVICE_ACCOUNT_JSON")
     if sa_raw:
@@ -750,10 +750,10 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
             row_vals = [_a_texto(fila.get(h, "")) for h in headers]
             ws.append_row(row_vals)
             return True, f"Sincronizado con la planilla en la pestaña «{pestana}»."
-        except Exception:  # noqa: BLE001
-            return False, "El registro quedó guardado en el sistema, pero la planilla en línea se actualizará en la próxima sincronización."
+        except Exception as e:  # noqa: BLE001
+            return False, f"No se pudo escribir en Google Sheets ({pestana}): {e}"
 
-    return False, "Guardado localmente en el sistema."
+    return False, "No hay webhook ni credencial de Google Sheets configurada en secrets."
 
 
 def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]:
@@ -2555,12 +2555,12 @@ def registrar_proyecto():
         partes_msg = ["¡Listo! El proyecto se registró correctamente."]
         if res_agenda and res_agenda[1]:
             partes_msg.append(res_agenda[1])
-        if ok_sheet:
+        if msg_sheet:
             partes_msg.append(msg_sheet)
 
         invalidar()
         limpiar_registro()
-        s["resultado"] = ("ok", " ".join(partes_msg))
+        s["resultado"] = ("ok" if ok_sheet else "aviso", " ".join(partes_msg))
     except Exception:  # noqa: BLE001
         s["resultado"] = ("error", "No pudimos registrar el proyecto en este momento. Revisa los datos e inténtalo nuevamente.")
 
@@ -2576,6 +2576,8 @@ def pg_registrar():
         banner("Registrar proyecto", res[1], "ok")
     elif res and res[0] == "error":
         banner("Registrar proyecto", res[1], "error")
+    elif res and res[0] == "aviso":
+        banner("Registrar proyecto", res[1], "base")
     else:
         banner("Registrar proyecto")
 
@@ -3090,9 +3092,14 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
 
 
 def sincronizar_planilla_general_sheets():
-    """Sincroniza bidireccionalmente Google Sheets <-> Supabase sin lanzar errores no controlados."""
+    """Sincroniza bidireccionalmente Google Sheets <-> Supabase limpiando caché."""
+    ss.pop("_cache", None)
+    ss.pop("_errores_db", None)
+    invalidar()
+
     procesados_total = 0
     errores_total: list[str] = []
+    avisos_sheets: list[str] = []
     ids_agendar_total: list[int] = []
     pestanas_leidas = 0
 
@@ -3113,8 +3120,10 @@ def sincronizar_planilla_general_sheets():
     if ids_agendar_total:
         agendar_proyectos(sorted(set(ids_agendar_total)))
 
+    ss.pop("_cache", None)
     invalidar()
 
+    # Exporta a Google Sheets los registros de la BD que aún no figuren en la hoja
     df_bd_actual = construir_dataframe_planilla_bd()
     df_sh_actual, _ = _leer_sheets_consolidado_seguro()
     claves_sh = set()
@@ -3126,18 +3135,21 @@ def sincronizar_planilla_general_sheets():
     for _, r in df_bd_actual.iterrows():
         fila_dict = r.to_dict()
         if _clave_sync(fila_dict) not in claves_sh:
-            ok_e, _ = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
+            ok_e, msg_e = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
             if ok_e:
                 exportados_sheets += 1
+            elif msg_e:
+                avisos_sheets.append(msg_e)
 
     registrar_carga_log(
         nombre_archivo="sincronizacion_bidireccional_sheets",
         tipo_plantilla="General",
         estado_carga="completada" if not errores_total else ("parcial" if procesados_total > 0 else "aviso"),
         filas_total=procesados_total + exportados_sheets + len(errores_total),
-        errores=errores_total,
+        errores=errores_total + avisos_sheets,
     )
 
+    ss.pop("_cache", None)
     invalidar()
     msg_partes = []
     if procesados_total > 0:
@@ -3151,6 +3163,9 @@ def sincronizar_planilla_general_sheets():
         st.info("No se pudo leer la hoja externa en este momento; se mantiene toda la información consolidada de la base de datos.")
     else:
         st.info("La base de datos y la planilla ya están alineadas con todos los registros disponibles.")
+
+    if avisos_sheets:
+        st.warning("Detalle Google Sheets: " + " | ".join(dict.fromkeys(avisos_sheets)[:3]))
 
     if errores_total:
         st.caption("Algunas filas fueron omitidas por formato incompleto sin interrumpir el proceso: " + " | ".join(errores_total[:5]))
@@ -3181,6 +3196,7 @@ def pg_planillas():
                 cnt_up, err_up, ids_up = _importar_dataframe_a_bd(df_up, archivo_subido.name)
                 if ids_up:
                     agendar_proyectos(sorted(set(ids_up)))
+                ss.pop("_cache", None)
                 invalidar()
                 st.success(f"Archivo «{archivo_subido.name}» procesado: {cnt_up} registro(s) guardados en la base de datos.")
                 if err_up:
@@ -4551,21 +4567,12 @@ def pg_cliente_perfil():
 st.markdown(CSS, unsafe_allow_html=True)
 desactivar_traduccion_navegador()
 
-pantalla = ss["pantalla"]
-rol = ss["rol"]
-
-if pantalla in PAGINAS_ADMIN and rol != "admin":
-    pantalla = ss["pantalla"] = "inicio"
-elif pantalla in PAGINAS_CLIENTE and rol != "cliente":
-    pantalla = ss["pantalla"] = "inicio"
-
-if pantalla == "inicio":
+p = ss["pantalla"]
+if p == "inicio":
     pg_inicio()
-elif pantalla == "login_cliente":
-    pg_login("cliente")
-elif pantalla == "login_admin":
-    pg_login("admin")
-elif pantalla in PAGINAS_ADMIN:
+elif p in ("login_cliente", "login_admin"):
+    pg_login(p.split("_")[1])
+elif p in PAGINAS_ADMIN and ss.get("rol") == "admin":
     sidebar_admin()
     avisos_db()
     {
@@ -4578,10 +4585,10 @@ elif pantalla in PAGINAS_ADMIN:
         "personal": pg_personal,
         "calendario": pg_calendario,
         "informes": pg_informes,
-    }[pantalla]()
-elif pantalla in PAGINAS_CLIENTE:
+    }[p]()
+elif p in PAGINAS_CLIENTE and ss.get("rol") == "cliente":
     avisos_db()
-    (pg_cliente_inicio if pantalla == "cliente_inicio" else pg_cliente_perfil)()
+    (pg_cliente_inicio if p == "cliente_inicio" else pg_cliente_perfil)()
 else:
     ss["pantalla"] = "inicio"
     pg_inicio()
