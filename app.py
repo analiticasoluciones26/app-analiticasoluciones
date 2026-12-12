@@ -856,6 +856,7 @@ def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]
 #  AGENDA · bloques coherentes en todo el plazo + liberación al desplegar
 # ══════════════════════════════════════════════════════════════════════
 DURACION_SESION_MIN = 120
+DESCANSO_BLOQUES_MIN = 20
 SESIONES_MAX_SEMANA = 5
 PASO_MIN = 30
 ESTADOS_SESION_OCUPAN = ("programada", "realizada")
@@ -1090,17 +1091,20 @@ def ocupacion(desde: date, hasta: date, bloqueos, tutorias, tut_horarios, sesion
             continue
         d, a, z = _fecha_ag(s.get("fecha_sesion")), _min_ag(s.get("hora_inicio")), _min_ag(s.get("hora_fin"))
         if d and desde <= d <= hasta and a is not None and z is not None:
-            marcar(d, a, z)
+            marcar(d, max(0, a - DESCANSO_BLOQUES_MIN), min(1440, z + DESCANSO_BLOQUES_MIN))
     return ocu
 
 
 def hueco_libre(dia: date, dur: int, horarios: list[dict], ocu: dict):
+    ocupados = ocu.get(dia, [])
     for a, z in tramos_trabajo(dia, horarios):
         m = a
         while m + dur <= z:
-            if not any(m < y and m + dur > x for x, y in ocu.get(dia, [])):
+            choques = [y for x, y in ocupados if m < y and m + dur > x]
+            if not choques:
                 return m, m + dur
-            m += PASO_MIN
+            prox = min(choques)
+            m = max(m + 1, prox)
     return None
 
 
@@ -1146,7 +1150,10 @@ def repartir_proyecto(p: dict, horarios: list[dict], ocu: dict, hoy: date, dur: 
                     continue
                 hueco = hueco_libre(dia, dur_bloque, horarios, ocu) or hueco_libre(dia, min(dur_bloque, 60), horarios, ocu)
                 if hueco:
-                    ocu.setdefault(dia, []).append(hueco)
+                    ocu.setdefault(dia, []).append((
+                        max(0, hueco[0] - DESCANSO_BLOQUES_MIN),
+                        min(1440, hueco[1] + DESCANSO_BLOQUES_MIN),
+                    ))
                     usados.add(dia)
                     minutos_asignados += (hueco[1] - hueco[0])
                     nuevas.append({
@@ -1348,7 +1355,10 @@ def reagendar_por_bloqueo(
 
         if hueco_hallado:
             d_new, (a_new, z_new) = hueco_hallado
-            ocu.setdefault(d_new, []).append((a_new, z_new))
+            ocu.setdefault(d_new, []).append((
+                max(0, a_new - DESCANSO_BLOQUES_MIN),
+                min(1440, z_new + DESCANSO_BLOQUES_MIN),
+            ))
             sb().table("sesion_programada").insert({
                 "id_proyecto": idp,
                 "fecha_sesion": d_new.isoformat(),
@@ -4406,6 +4416,40 @@ def lista_bloqueos_html(blq_df: pd.DataFrame):
     md(h + "</div>")
 
 
+def _buscar_cruces_horario(
+    horarios_ex: list[dict],
+    dias_sel: list[str],
+    ini_m: int,
+    fin_m: int,
+    v_desde: date | None,
+    v_hasta: date | None,
+    excluir_id: int | None = None,
+) -> list[str]:
+    n_vd = v_desde or date.min
+    n_vh = v_hasta or date.max
+    cruces: list[str] = []
+    for d in dias_sel:
+        ds_num = DIAS_MAP_1_7[d]
+        for hx in horarios_ex:
+            if excluir_id is not None and entero(hx.get("id_horario")) == excluir_id:
+                continue
+            if hx.get("activo") is False:
+                continue
+            if entero(hx.get("dia_semana")) != ds_num:
+                continue
+            ex_vd = _fecha_ag(hx.get("vigente_desde")) or date.min
+            ex_vh = _fecha_ag(hx.get("vigente_hasta")) or date.max
+            if max(ex_vd, n_vd) > min(ex_vh, n_vh):
+                continue
+            ex_ini = _min_ag(hx.get("hora_inicio"))
+            ex_fin = _min_ag(hx.get("hora_fin"))
+            if ex_ini is not None and ex_fin is not None and ini_m < ex_fin and ex_ini < fin_m:
+                rango_ex = formato_rango_horario(hora_txt(hx.get("hora_inicio")), hora_txt(hx.get("hora_fin")))
+                cruces.append(f"{d} ({rango_ex})")
+                break
+    return cruces
+
+
 def pg_personal():
     hoy = date.today()
     u_adm = ss.get("usuario") or {}
@@ -4454,26 +4498,9 @@ def pg_personal():
                             horarios_ex = consulta("horario_trabajo").to_dict("records")
                         nuevo_ini_m = hhi.hour * 60 + hhi.minute
                         nuevo_fin_m = hhf.hour * 60 + hhf.minute
-                        n_vd = hv_desde or date.min
-                        n_vh = hv_hasta or date.max
-                        cruces: list[str] = []
-                        for d in hdias_sel:
-                            ds_num = DIAS_MAP_1_7[d]
-                            for hx in horarios_ex:
-                                if hx.get("activo") is False:
-                                    continue
-                                if entero(hx.get("dia_semana")) != ds_num:
-                                    continue
-                                ex_vd = _fecha_ag(hx.get("vigente_desde")) or date.min
-                                ex_vh = _fecha_ag(hx.get("vigente_hasta")) or date.max
-                                if max(ex_vd, n_vd) > min(ex_vh, n_vh):
-                                    continue
-                                ex_ini = _min_ag(hx.get("hora_inicio"))
-                                ex_fin = _min_ag(hx.get("hora_fin"))
-                                if ex_ini is not None and ex_fin is not None and nuevo_ini_m < ex_fin and ex_ini < nuevo_fin_m:
-                                    rango_ex = formato_rango_horario(hora_txt(hx.get("hora_inicio")), hora_txt(hx.get("hora_fin")))
-                                    cruces.append(f"{d} ({rango_ex})")
-                                    break
+                        cruces = _buscar_cruces_horario(
+                            horarios_ex, hdias_sel, nuevo_ini_m, nuevo_fin_m, hv_desde, hv_hasta,
+                        )
                         if cruces:
                             st.error(
                                 "Ya existe una jornada activa que se cruza en el horario y vigencia seleccionados: "
@@ -4613,6 +4640,217 @@ def pg_personal():
         with d_b:
             md(f'<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario registrados <span class="ctx">({len(blq_df)})</span></div>')
             lista_bloqueos_html(blq_df)
+
+    with st.container(key="panel_pers_gestion"):
+        panel_cab(
+            "Modificar o eliminar jornadas y bloqueos",
+            "Edita o elimina jornadas laborales y bloqueos ya registrados en tu agenda.",
+        )
+        g1, g2 = st.columns(2)
+
+        with g1:
+            md('<div class="sec-title" style="margin-bottom:8px">Jornadas laborales</div>')
+            ht_opts: dict[int, dict] = {}
+            for r in ht_df.to_dict("records"):
+                idh = entero(r.get("id_horario"))
+                if idh is not None:
+                    ht_opts[idh] = r
+
+            if not ht_opts:
+                md('<div class="ctx">No hay jornadas laborales registradas para modificar o eliminar.</div>')
+            else:
+                def _fmt_ht(idh_sel: int) -> str:
+                    row = ht_opts.get(idh_sel, {})
+                    ds = entero(row.get("dia_semana"))
+                    d_lbl = NUM_A_DIA.get(ds, "—") if ds is not None else "—"
+                    h_lbl = formato_rango_horario(hora_txt(row.get("hora_inicio")), hora_txt(row.get("hora_fin"))) or "—"
+                    vd_lbl = fecha_txt(row.get("vigente_desde"))
+                    vh_lbl = fecha_txt(row.get("vigente_hasta"))
+                    vig_lbl = f"Desde {vd_lbl}" if vh_lbl == "—" else f"{vd_lbl} – {vh_lbl}"
+                    est_lbl = "Activo" if row.get("activo") is not False else "Inactivo"
+                    return f"#{idh_sel} · {d_lbl} · {h_lbl} · {vig_lbl} ({est_lbl})"
+
+                sel_ht_id = st.selectbox(
+                    "Selecciona una jornada",
+                    options=list(ht_opts.keys()),
+                    format_func=_fmt_ht,
+                    key="edit_ht_sel_id",
+                )
+                ht_sel = ht_opts[sel_ht_id]
+                ds_cur = entero(ht_sel.get("dia_semana"))
+                dia_cur = NUM_A_DIA.get(ds_cur, DIAS_SEMANA[0]) if ds_cur is not None else DIAS_SEMANA[0]
+                if dia_cur not in DIAS_SEMANA:
+                    dia_cur = DIAS_SEMANA[0]
+                hi_cur_m = _min_ag(ht_sel.get("hora_inicio"))
+                hf_cur_m = _min_ag(ht_sel.get("hora_fin"))
+                hi_cur_t = time(hi_cur_m // 60, hi_cur_m % 60) if hi_cur_m is not None else time(9, 0)
+                hf_cur_t = time(hf_cur_m // 60, hf_cur_m % 60) if hf_cur_m is not None else time(18, 0)
+                vd_cur = _fecha_ag(ht_sel.get("vigente_desde")) or hoy
+                vh_cur = _fecha_ag(ht_sel.get("vigente_hasta"))
+                act_cur = ht_sel.get("activo") is not False
+
+                e_dia = st.selectbox(
+                    "Día de la semana",
+                    options=DIAS_SEMANA,
+                    index=DIAS_SEMANA.index(dia_cur),
+                    key=f"edit_ht_dia_{sel_ht_id}",
+                )
+                eh1, eh2 = st.columns(2)
+                e_hi = eh1.time_input("Inicio jornada", value=hi_cur_t, key=f"edit_ht_hi_{sel_ht_id}")
+                e_hf = eh2.time_input("Fin jornada", value=hf_cur_t, key=f"edit_ht_hf_{sel_ht_id}")
+                ev1, ev2 = st.columns(2)
+                e_vd = ev1.date_input("Vigente desde", value=vd_cur, format="DD/MM/YYYY", key=f"edit_ht_vd_{sel_ht_id}")
+                e_vh = ev2.date_input("Vigente hasta (opcional)", value=vh_cur, format="DD/MM/YYYY", key=f"edit_ht_vh_{sel_ht_id}")
+                e_act = st.checkbox("Jornada activa", value=act_cur, key=f"edit_ht_act_{sel_ht_id}")
+
+                bh1, bh2 = st.columns(2)
+                if bh1.button("Guardar cambios", type="primary", icon=":material/save:", key=f"btn_upd_ht_{sel_ht_id}", use_container_width=True):
+                    if e_hi >= e_hf:
+                        st.error("La hora de inicio debe ser anterior a la hora de fin.")
+                    elif e_vh is not None and e_vh < e_vd:
+                        st.error("La fecha «Vigente hasta» no puede ser anterior a «Vigente desde».")
+                    else:
+                        try:
+                            try:
+                                horarios_ex = sb().table("horario_trabajo").select("*").execute().data or []
+                            except Exception:  # noqa: BLE001
+                                horarios_ex = consulta("horario_trabajo").to_dict("records")
+                            cruces_upd = (
+                                _buscar_cruces_horario(
+                                    horarios_ex,
+                                    [e_dia],
+                                    e_hi.hour * 60 + e_hi.minute,
+                                    e_hf.hour * 60 + e_hf.minute,
+                                    e_vd,
+                                    e_vh,
+                                    excluir_id=sel_ht_id,
+                                )
+                                if e_act
+                                else []
+                            )
+                            if cruces_upd:
+                                st.error(
+                                    "Ya existe otra jornada activa que se cruza en el horario y vigencia seleccionados: "
+                                    + ", ".join(cruces_upd)
+                                    + "."
+                                )
+                            else:
+                                sb().table("horario_trabajo").update({
+                                    "dia_semana": DIAS_MAP_1_7[e_dia],
+                                    "hora_inicio": e_hi.strftime("%H:%M:%S"),
+                                    "hora_fin": e_hf.strftime("%H:%M:%S"),
+                                    "vigente_desde": e_vd.isoformat(),
+                                    "vigente_hasta": e_vh.isoformat() if e_vh is not None else None,
+                                    "activo": bool(e_act),
+                                }).eq("id_horario", sel_ht_id).execute()
+                                invalidar()
+                                ss["pers_msg"] = ("ok", f"Jornada laboral #{sel_ht_id} actualizada correctamente.")
+                                st.rerun()
+                        except Exception as e:  # noqa: BLE001
+                            st.error(f"Error al actualizar jornada: {e}")
+
+                if bh2.button("Eliminar jornada", icon=":material/delete:", key=f"btn_del_ht_{sel_ht_id}", use_container_width=True):
+                    try:
+                        sb().table("horario_trabajo").delete().eq("id_horario", sel_ht_id).execute()
+                        invalidar()
+                        ss["pers_msg"] = ("ok", f"Jornada laboral #{sel_ht_id} eliminada correctamente.")
+                        st.rerun()
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Error al eliminar jornada: {e}")
+
+        with g2:
+            md('<div class="sec-title" style="margin-bottom:8px">Bloqueos de horario</div>')
+            blq_opts: dict[int, dict] = {}
+            blq_ord = blq_df.sort_values("fecha_inicio", ascending=False, na_position="last") if not blq_df.empty else blq_df
+            for r in blq_ord.to_dict("records"):
+                idb = entero(r.get("id_bloqueo"))
+                if idb is not None:
+                    blq_opts[idb] = r
+
+            if not blq_opts:
+                md('<div class="ctx">No hay bloqueos de horario registrados para modificar o eliminar.</div>')
+            else:
+                def _fmt_blq(idb_sel: int) -> str:
+                    row = blq_opts.get(idb_sel, {})
+                    t_lbl = (_a_texto(row.get("tipo")) or "Personal").capitalize()
+                    m_lbl = limpio(row.get("motivo")) or "Sin motivo"
+                    fi_lbl = fecha_txt(row.get("fecha_inicio"))
+                    ff_lbl = fecha_txt(row.get("fecha_fin"))
+                    fs_lbl = fi_lbl if fi_lbl == ff_lbl or ff_lbl == "—" else f"{fi_lbl} – {ff_lbl}"
+                    hr_lbl = formato_rango_bloqueo(hora_txt(row.get("hora_inicio")), hora_txt(row.get("hora_fin")))
+                    return f"#{idb_sel} · {t_lbl} · {m_lbl} · {fs_lbl} ({hr_lbl})"
+
+                sel_blq_id = st.selectbox(
+                    "Selecciona un bloqueo",
+                    options=list(blq_opts.keys()),
+                    format_func=_fmt_blq,
+                    key="edit_blq_sel_id",
+                )
+                blq_sel = blq_opts[sel_blq_id]
+                tipo_cur_low = _a_texto(blq_sel.get("tipo")).lower()
+                idx_tipo = next((i for i, t in enumerate(TIPOS_BLOQUEO) if t.lower() == tipo_cur_low), 0)
+                mot_cur = _a_texto(blq_sel.get("motivo"))
+                fini_cur = _fecha_ag(blq_sel.get("fecha_inicio")) or hoy
+                ffin_cur = _fecha_ag(blq_sel.get("fecha_fin")) or fini_cur
+                hi_blq_s = hora_txt(blq_sel.get("hora_inicio"))
+                hf_blq_s = hora_txt(blq_sel.get("hora_fin"))
+                todo_dia_cur = (
+                    (not hi_blq_s and not hf_blq_s)
+                    or (hi_blq_s.startswith("00:00") and (not hf_blq_s or hf_blq_s.startswith("00:00")))
+                )
+                hi_blq_m = _min_ag(hi_blq_s)
+                hf_blq_m = _min_ag(hf_blq_s)
+                hi_blq_t = time(hi_blq_m // 60, hi_blq_m % 60) if (not todo_dia_cur and hi_blq_m is not None) else time(9, 0)
+                hf_blq_t = time(hf_blq_m // 60, hf_blq_m % 60) if (not todo_dia_cur and hf_blq_m is not None) else time(18, 0)
+
+                eb_tipo = st.selectbox("Tipo de bloqueo", TIPOS_BLOQUEO, index=idx_tipo, key=f"edit_blq_tipo_{sel_blq_id}")
+                eb_mot = st.text_input("Motivo", value=mot_cur, key=f"edit_blq_mot_{sel_blq_id}", placeholder="Ej: Vacaciones, trámite médico o reunión")
+                eba, ebb = st.columns(2)
+                eb_fini = eba.date_input("Desde", value=fini_cur, format="DD/MM/YYYY", key=f"edit_blq_fini_{sel_blq_id}")
+                eb_ffin = ebb.date_input("Hasta", value=ffin_cur, format="DD/MM/YYYY", key=f"edit_blq_ffin_{sel_blq_id}")
+                eb_todo_dia = st.checkbox("Todo el día", value=todo_dia_cur, key=f"edit_blq_td_{sel_blq_id}")
+                if not eb_todo_dia:
+                    ebh1, ebh2 = st.columns(2)
+                    eb_hi = ebh1.time_input("Hora inicio", value=hi_blq_t, key=f"edit_blq_hi_{sel_blq_id}")
+                    eb_hf = ebh2.time_input("Hora fin", value=hf_blq_t, key=f"edit_blq_hf_{sel_blq_id}")
+                else:
+                    eb_hi = None
+                    eb_hf = None
+
+                bb1, bb2 = st.columns(2)
+                if bb1.button("Guardar cambios", type="primary", icon=":material/save:", key=f"btn_upd_blq_{sel_blq_id}", use_container_width=True):
+                    if eb_ffin < eb_fini:
+                        st.error("La fecha final debe ser igual o posterior a la inicial.")
+                    elif not eb_todo_dia and eb_hi is not None and eb_hf is not None and eb_hi >= eb_hf:
+                        st.error("La hora de inicio del bloqueo debe ser anterior a la hora de fin.")
+                    else:
+                        try:
+                            sb().table("bloqueo_horario").update({
+                                "tipo": eb_tipo.strip().lower(),
+                                "motivo": (eb_mot or "").strip() or None,
+                                "fecha_inicio": eb_fini.isoformat(),
+                                "fecha_fin": eb_ffin.isoformat(),
+                                "hora_inicio": eb_hi.strftime("%H:%M:%S") if (not eb_todo_dia and eb_hi is not None) else None,
+                                "hora_fin": eb_hf.strftime("%H:%M:%S") if (not eb_todo_dia and eb_hf is not None) else None,
+                            }).eq("id_bloqueo", sel_blq_id).execute()
+                            invalidar()
+                            msg_reag = reagendar_por_bloqueo(eb_fini, eb_ffin, eb_hi, eb_hf)
+                            invalidar()
+                            ss["pers_msg"] = ("ok", f"Bloqueo #{sel_blq_id} actualizado correctamente. {msg_reag}")
+                            st.rerun()
+                        except Exception as e:  # noqa: BLE001
+                            st.error(f"Error al actualizar bloqueo: {e}")
+
+                if bb2.button("Eliminar bloqueo", icon=":material/delete:", key=f"btn_del_blq_{sel_blq_id}", use_container_width=True):
+                    try:
+                        sb().table("bloqueo_horario").delete().eq("id_bloqueo", sel_blq_id).execute()
+                        invalidar()
+                        msg_reag = reagendar_por_bloqueo()
+                        invalidar()
+                        ss["pers_msg"] = ("ok", f"Bloqueo #{sel_blq_id} eliminado correctamente. {msg_reag}")
+                        st.rerun()
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"Error al eliminar bloqueo: {e}")
     pie_admin()
 
 
