@@ -352,44 +352,82 @@ def desactivar_traduccion_navegador():
         """
         <script>
         (function() {
+            function setAttrIfDiff(el, attr, val) {
+                if (el && el.getAttribute(attr) !== val) {
+                    el.setAttribute(attr, val);
+                }
+            }
+            function addClassIfMissing(el, cls) {
+                if (el && el.classList && !el.classList.contains(cls)) {
+                    el.classList.add(cls);
+                }
+            }
             function aplicarSinTraducir(doc) {
                 if (!doc) return;
                 try {
-                    doc.documentElement.setAttribute('lang', 'es');
-                    doc.documentElement.setAttribute('xml:lang', 'es');
-                    doc.documentElement.setAttribute('translate', 'no');
-                    doc.documentElement.classList.add('notranslate');
+                    setAttrIfDiff(doc.documentElement, 'lang', 'es');
+                    setAttrIfDiff(doc.documentElement, 'xml:lang', 'es');
+                    setAttrIfDiff(doc.documentElement, 'translate', 'no');
+                    addClassIfMissing(doc.documentElement, 'notranslate');
                     if (doc.body) {
-                        doc.body.setAttribute('lang', 'es');
-                        doc.body.setAttribute('translate', 'no');
-                        doc.body.classList.add('notranslate');
+                        setAttrIfDiff(doc.body, 'lang', 'es');
+                        setAttrIfDiff(doc.body, 'translate', 'no');
+                        addClassIfMissing(doc.body, 'notranslate');
                     }
                     if (doc.head) {
-                        if (!doc.head.querySelector('meta[name="google"][content="notranslate"]')) {
-                            var metaG = doc.createElement('meta');
+                        var metaG = doc.head.querySelector('meta[name="google"]');
+                        if (!metaG) {
+                            metaG = doc.createElement('meta');
                             metaG.setAttribute('name', 'google');
                             metaG.setAttribute('content', 'notranslate');
                             doc.head.appendChild(metaG);
+                        } else {
+                            setAttrIfDiff(metaG, 'content', 'notranslate');
                         }
-                        if (!doc.head.querySelector('meta[http-equiv="Content-Language"]')) {
-                            var metaL = doc.createElement('meta');
+                        var metaL = doc.head.querySelector('meta[http-equiv="Content-Language"]');
+                        if (!metaL) {
+                            metaL = doc.createElement('meta');
                             metaL.setAttribute('http-equiv', 'Content-Language');
                             metaL.setAttribute('content', 'es');
                             doc.head.appendChild(metaL);
+                        } else {
+                            setAttrIfDiff(metaL, 'content', 'es');
                         }
+                    }
+                    var conts = doc.querySelectorAll('.stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"]');
+                    for (var i = 0; i < conts.length; i++) {
+                        setAttrIfDiff(conts[i], 'lang', 'es');
+                        setAttrIfDiff(conts[i], 'translate', 'no');
+                        addClassIfMissing(conts[i], 'notranslate');
                     }
                 } catch (e) {}
             }
             aplicarSinTraducir(document);
             try {
-                var pDoc = window.parent.document;
+                var pWin = window.parent;
+                var pDoc = pWin.document;
                 aplicarSinTraducir(pDoc);
-                if (!window.parent.__asNoTranslateObserver && pDoc.body) {
-                    var obs = new MutationObserver(function() {
+                if (!pWin.__asNoTranslateHtmlObserver && pDoc.documentElement) {
+                    var obsHtml = new MutationObserver(function() {
                         aplicarSinTraducir(pDoc);
                     });
-                    obs.observe(pDoc.body, { attributes: true, attributeFilter: ['translate', 'lang', 'class'], childList: false });
-                    window.parent.__asNoTranslateObserver = obs;
+                    obsHtml.observe(pDoc.documentElement, {
+                        attributes: true,
+                        attributeFilter: ['translate', 'lang', 'xml:lang', 'class'],
+                    });
+                    pWin.__asNoTranslateHtmlObserver = obsHtml;
+                }
+                if (!pWin.__asNoTranslateObserver && pDoc.body) {
+                    var obsBody = new MutationObserver(function() {
+                        aplicarSinTraducir(pDoc);
+                    });
+                    obsBody.observe(pDoc.body, {
+                        attributes: true,
+                        attributeFilter: ['translate', 'lang', 'class'],
+                        childList: true,
+                        subtree: true,
+                    });
+                    pWin.__asNoTranslateObserver = obsBody;
                 }
             } catch (e) {}
         })();
@@ -791,17 +829,25 @@ def anexar_fila_google_sheets(pestana: str, fila: dict) -> tuple[bool, str]:
         except Exception as e:  # noqa: BLE001
             return False, f"No se pudo escribir en Google Sheets ({pestana}): {e}"
 
-    return False, "No hay webhook ni credencial de Google Sheets configurada en secrets."
+    return False, ""
+
+
+def _sheets_escritura_configurada() -> bool:
+    webhook_url = str(st.secrets.get("GOOGLE_APPS_SCRIPT_WEBHOOK_URL", "")).strip()
+    sa_raw = st.secrets.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    return bool(webhook_url or sa_raw)
 
 
 def guardar_en_planilla_automatico(pestana: str, fila: dict) -> tuple[bool, str]:
+    if not _sheets_escritura_configurada():
+        return False, ""
     ok, msg = anexar_fila_google_sheets(pestana, fila)
     registrar_carga_log(
         nombre_archivo=f"auto_{pestana}.gsheet",
         tipo_plantilla=pestana,
         estado_carga="completada" if ok else "pendiente",
         filas_total=1,
-        errores=[] if ok else [str(msg)],
+        errores=[] if ok else ([str(msg)] if msg else []),
     )
     return ok, str(msg)
 
@@ -2286,7 +2332,7 @@ def login_admin(identificador: str, clave: str) -> bool:
 
 
 def login_cliente(rut_txt: str) -> bool:
-    rut_fmt = formato_rut_con_puntos_y_guion(rut_txt)
+    rut_fmt = parsear_rut_chileno(rut_txt)
     if not rut_fmt:
         return False
     rut_cmp = limpia_rut_cmp(rut_fmt)
@@ -2402,7 +2448,7 @@ def pg_login(rol: str):
         with st.form(f"form_login_{rol}"):
             if es_admin:
                 ident = st.text_input(
-                    f"RUT{dos_p}", key=k_correo,
+                    f"RUT{dos_p}", key=k_correo, max_chars=12,
                     placeholder="Ej: 12.345.678-9",
                 )
                 clave = st.text_input(
@@ -2413,6 +2459,7 @@ def pg_login(rol: str):
                 ident = st.text_input(
                     f"RUT{dos_p}",
                     key=k_correo,
+                    max_chars=12,
                     placeholder="Ej: 12.345.678-9",
                 )
                 clave = ""
@@ -2440,6 +2487,88 @@ def pg_login(rol: str):
                 use_container_width=True,
                 disabled=segundos_restantes > 0,
             )
+        components.html(
+            f"""
+            <script>
+            (function() {{
+                var selector = '.st-key-{k_correo} input';
+                function formatearRut(raw) {{
+                    var limpio = (raw || '').toUpperCase().replace(/[^0-9K]/g, '');
+                    if (!limpio) return '';
+                    if (limpio.length === 1) {{
+                        return limpio === 'K' ? '' : limpio;
+                    }}
+                    var cuerpo = limpio.slice(0, -1).replace(/[^0-9]/g, '').slice(0, 8);
+                    var dv = limpio.slice(-1);
+                    if (!cuerpo) return '';
+                    var cuerpoFmt = cuerpo.replace(/\\B(?=(\\d{{3}})+(?!\\d))/g, '.');
+                    return cuerpoFmt + '-' + dv;
+                }}
+                function fijarValorReact(el, valor) {{
+                    var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                    el.__asRutLock = true;
+                    try {{
+                        if (desc && desc.set) {{
+                            desc.set.call(el, valor);
+                        }} else {{
+                            el.value = valor;
+                        }}
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    }} finally {{
+                        el.__asRutLock = false;
+                    }}
+                }}
+                function enlazar() {{
+                    var doc;
+                    try {{ doc = window.parent.document; }} catch (e) {{ doc = document; }}
+                    var el = doc.querySelector(selector);
+                    if (!el || el.__asRutBound) return;
+                    el.__asRutBound = true;
+                    el.setAttribute('maxlength', '12');
+                    el.setAttribute('inputmode', 'text');
+
+                    el.addEventListener('keydown', function(e) {{
+                        if (e.ctrlKey || e.metaKey || e.altKey) return;
+                        var nav = ['Backspace', 'Delete', 'Tab', 'Enter', 'Escape', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+                        if (nav.indexOf(e.key) !== -1) return;
+                        if (e.key.length === 1) {{
+                            if (!/^[0-9kK.\\-]$/.test(e.key)) {{
+                                e.preventDefault();
+                                return;
+                            }}
+                            if (/^[0-9kK]$/.test(e.key) && el.selectionStart === el.selectionEnd) {{
+                                var utiles = (el.value || '').replace(/[^0-9kK]/g, '');
+                                if (utiles.length >= 9) {{
+                                    e.preventDefault();
+                                }}
+                            }}
+                        }}
+                    }});
+
+                    el.addEventListener('input', function() {{
+                        if (el.__asRutLock) return;
+                        var nuevo = formatearRut(el.value);
+                        if (nuevo.length > 12) nuevo = nuevo.slice(0, 12);
+                        if (nuevo !== el.value) {{
+                            fijarValorReact(el, nuevo);
+                        }}
+                    }});
+                }}
+                enlazar();
+                try {{
+                    var pDoc = window.parent.document;
+                    if (!pDoc.__asRutObserver_{rol} && pDoc.body) {{
+                        var obs = new MutationObserver(enlazar);
+                        obs.observe(pDoc.body, {{ childList: true, subtree: true }});
+                        pDoc.__asRutObserver_{rol} = obs;
+                    }}
+                }} catch (e) {{}}
+            }})();
+            </script>
+            """,
+            height=0,
+            width=0,
+        )
         st.button("Volver al inicio", icon=":material/arrow_back:", on_click=ir, args=("inicio",),
                   key="volver_inicio", use_container_width=True)
         if es_admin:
@@ -2741,7 +2870,7 @@ def registrar_proyecto():
 
             invalidar()
             limpiar_registro()
-            s["resultado"] = ("ok" if ok_sheet else "aviso", " ".join(partes_msg))
+            s["resultado"] = ("ok" if (ok_sheet or not msg_sheet) else "aviso", " ".join(partes_msg))
         except Exception:  # noqa: BLE001
             s["resultado"] = ("error", "No pudimos registrar el proyecto en este momento. Revisa los datos e inténtalo nuevamente.")
     finally:
@@ -3184,6 +3313,7 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
     procesados = 0
     errores: list[str] = []
     ids_agendar: list[int] = []
+    ids_clientes_importados: list[int] = []
 
     for idx, fila in df.iterrows():
         tipo_reg = _a_texto(fila.get("tipo_registro")).lower()
@@ -3256,6 +3386,7 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
                 idc_guardado = entero(((res_cli.data or [{}])[0]).get("id_cliente")) or _buscar_id_cliente_por_rut(rut_formateado, {})
                 if idc_guardado is not None:
                     rut_a_id_cliente[rut_cmp_cli] = idc_guardado
+                    ids_clientes_importados.append(idc_guardado)
                 procesados += 1
             except Exception as e:  # noqa: BLE001
                 errores.append(f"[{origen_nombre}] Fila {idx + 2}: no se pudo guardar cliente ({e}).")
@@ -3333,7 +3464,53 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
             except Exception as e:  # noqa: BLE001
                 errores.append(f"[{origen_nombre}] Fila {idx + 2}: no se pudo guardar proyecto ({e}).")
 
-    return procesados, errores, ids_agendar
+    for idc_imp in sorted(set(ids_clientes_importados)):
+        ids_agendar.extend(_proyectos_pendientes_sin_sesiones(idc_imp))
+
+    return procesados, errores, sorted(set(ids_agendar))
+
+
+def _proyectos_pendientes_sin_sesiones(id_cliente: int | None = None) -> list[int]:
+    hoy = hoy_agenda()
+    try:
+        proys = (
+            _leer("proyecto", "id_cliente", [id_cliente])
+            if id_cliente is not None
+            else _leer("proyecto")
+        )
+    except Exception:  # noqa: BLE001
+        proys = consulta("proyecto").to_dict("records")
+
+    candidatos: list[int] = []
+    for p in proys:
+        idp = entero(p.get("id_proyecto"))
+        if idp is None:
+            continue
+        if id_cliente is not None and entero(p.get("id_cliente")) != id_cliente:
+            continue
+        raw_est = _a_texto(p.get("estado_proyecto")).lower()
+        if raw_est == "cancelado" or norm_estado(raw_est) == ESTADO_TERMINADO:
+            continue
+        if _fecha_ag(p.get("fecha_termino_estimada")) is None:
+            continue
+        candidatos.append(idp)
+
+    if not candidatos:
+        return []
+
+    try:
+        sesiones = _leer("sesion_programada", "id_proyecto", candidatos)
+    except Exception:  # noqa: BLE001
+        sesiones = []
+    con_sesion: set[int] = set()
+    for s in sesiones:
+        if (_a_texto(s.get("estado_sesion")) or "programada").lower() != "programada":
+            continue
+        f_s = _fecha_ag(s.get("fecha_sesion"))
+        idp_s = entero(s.get("id_proyecto"))
+        if idp_s is not None and f_s is not None and f_s >= hoy:
+            con_sesion.add(idp_s)
+    return [idp for idp in candidatos if idp not in con_sesion]
 
 
 def sincronizar_planilla_general_sheets():
@@ -3362,29 +3539,29 @@ def sincronizar_planilla_general_sheets():
         errores_total.extend(p_err)
         ids_agendar_total.extend(p_ids)
 
-    if ids_agendar_total:
-        agendar_proyectos(sorted(set(ids_agendar_total)))
+    res_agenda_sync = agendar_proyectos(sorted(set(ids_agendar_total))) if ids_agendar_total else None
 
     ss.pop("_cache", None)
     invalidar()
 
-    # Exporta a Google Sheets los registros de la BD que aún no figuren en la hoja
-    df_bd_actual = construir_dataframe_planilla_bd()
-    df_sh_actual, _ = _leer_sheets_consolidado_seguro()
-    claves_sh = set()
-    if not df_sh_actual.empty:
-        for _, r in df_sh_actual.iterrows():
-            claves_sh.add(_clave_sync(r.to_dict()))
-
+    # Exporta a Google Sheets los registros de la BD que aún no figuren en la hoja (solo si hay escritura configurada)
     exportados_sheets = 0
-    for _, r in df_bd_actual.iterrows():
-        fila_dict = r.to_dict()
-        if _clave_sync(fila_dict) not in claves_sh:
-            ok_e, msg_e = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
-            if ok_e:
-                exportados_sheets += 1
-            elif msg_e:
-                avisos_sheets.append(str(msg_e))
+    if _sheets_escritura_configurada():
+        df_bd_actual = construir_dataframe_planilla_bd()
+        df_sh_actual, _ = _leer_sheets_consolidado_seguro()
+        claves_sh = set()
+        if not df_sh_actual.empty:
+            for _, r in df_sh_actual.iterrows():
+                claves_sh.add(_clave_sync(r.to_dict()))
+
+        for _, r in df_bd_actual.iterrows():
+            fila_dict = r.to_dict()
+            if _clave_sync(fila_dict) not in claves_sh:
+                ok_e, msg_e = anexar_fila_google_sheets(PLANILLA_GENERAL_SHEET, fila_dict)
+                if ok_e:
+                    exportados_sheets += 1
+                elif msg_e and "webhook" not in msg_e.lower() and "credencial" not in msg_e.lower() and "secrets" not in msg_e.lower():
+                    avisos_sheets.append(str(msg_e))
 
     registrar_carga_log(
         nombre_archivo="sincronizacion_bidireccional_sheets",
@@ -3401,6 +3578,8 @@ def sincronizar_planilla_general_sheets():
         msg_partes.append(f"{procesados_total} registro(s) cargados/actualizados en la base de datos")
     if exportados_sheets > 0:
         msg_partes.append(f"{exportados_sheets} registro(s) enviados a Google Sheets")
+    if res_agenda_sync and res_agenda_sync[1]:
+        msg_partes.append(res_agenda_sync[1])
 
     if msg_partes:
         st.success("Sincronización completa: " + " · ".join(msg_partes) + ".")
@@ -3442,11 +3621,12 @@ def pg_planillas():
                 else:
                     df_up = pd.read_excel(archivo_subido, dtype=str)
                 cnt_up, err_up, ids_up = _importar_dataframe_a_bd(df_up, archivo_subido.name)
-                if ids_up:
-                    agendar_proyectos(sorted(set(ids_up)))
+                res_agenda_up = agendar_proyectos(sorted(set(ids_up))) if ids_up else None
                 ss.pop("_cache", None)
                 invalidar()
                 st.success(f"Archivo «{archivo_subido.name}» procesado: {cnt_up} registro(s) guardados en la base de datos.")
+                if res_agenda_up and res_agenda_up[1]:
+                    st.info(res_agenda_up[1])
                 if err_up:
                     st.caption("Observaciones: " + " | ".join(err_up[:5]))
             except Exception as e:  # noqa: BLE001
@@ -3832,6 +4012,17 @@ def registrar_cliente():
     try:
         res_ins = sb().table("cliente").insert(payload).execute()
         idc_nuevo = entero(((res_ins.data or [{}])[0]).get("id_cliente"))
+
+        res_agenda_cli = None
+        if idc_nuevo is not None:
+            ids_asoc = [entero(x) for x in (s.get("nc_proyectos_asoc") or []) if entero(x) is not None]
+            if ids_asoc:
+                sb().table("proyecto").update({"id_cliente": idc_nuevo}).in_("id_proyecto", ids_asoc).execute()
+            ids_pend = _proyectos_pendientes_sin_sesiones(idc_nuevo)
+            ids_agendar_cli = sorted(set(ids_asoc + ids_pend))
+            if ids_agendar_cli:
+                res_agenda_cli = agendar_proyectos(ids_agendar_cli)
+
         fila_sheet = {
             **payload,
             "tipo_registro": "cliente",
@@ -3844,14 +4035,19 @@ def registrar_cliente():
             "comuna": payload["comuna_cliente"] or "",
         }
         guardar_en_planilla_automatico("planilla", fila_sheet)
-        anexar_fila_google_sheets("clientes", fila_sheet)
+        if _sheets_escritura_configurada():
+            anexar_fila_google_sheets("clientes", fila_sheet)
 
         invalidar()
         for k in ("nc_nombre", "nc_rut", "nc_correo", "nc_tel", "nc_empresa"):
             s[k] = ""
         s["nc_region"] = None
         s["nc_comuna"] = None
-        s["resultado_cli"] = ("ok", "Registro exitoso")
+        s["nc_proyectos_asoc"] = []
+        msg_ok_cli = "Registro exitoso."
+        if res_agenda_cli and res_agenda_cli[1]:
+            msg_ok_cli = f"{msg_ok_cli} {res_agenda_cli[1]}"
+        s["resultado_cli"] = ("ok" if (not res_agenda_cli or res_agenda_cli[0] == "ok") else "aviso", msg_ok_cli)
     except Exception as e:  # noqa: BLE001
         det = str(e).lower()
         if "rut" in det:
@@ -3901,7 +4097,25 @@ def pg_clientes():
 
     r = ss.get("resultado_cli")
     if r:
-        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else "error")
+        banner("Registro de cliente", r[1], "ok" if r[0] == "ok" else ("base" if r[0] == "aviso" else "error"))
+
+    ids_sin_sesion = set(_proyectos_pendientes_sin_sesiones())
+    opts_proy_pend: dict[int, str] = {}
+    for pr in p.to_dict("records"):
+        idp_p = entero(pr.get("id_proyecto"))
+        if idp_p is None:
+            continue
+        est_p = _a_texto(pr.get("estado_proyecto")).lower()
+        if est_p == "cancelado" or norm_estado(est_p) == ESTADO_TERMINADO:
+            continue
+        idc_p = entero(pr.get("id_cliente"))
+        if idc_p is None or idp_p in ids_sin_sesion:
+            nom_p = limpio(pr.get("nombre_proyecto")) or f"Proyecto {idp_p}"
+            etq_extra = "Sin cliente" if idc_p is None else "Sin bloques"
+            opts_proy_pend[idp_p] = f"{codigo_proyecto(idp_p)} · {nom_p} ({etq_extra})"
+
+    if "nc_proyectos_asoc" in ss:
+        ss["nc_proyectos_asoc"] = [x for x in (ss["nc_proyectos_asoc"] or []) if x in opts_proy_pend]
 
     with st.expander("Registrar cliente", expanded=bool(ss.get("errores"))):
         err = ss.get("errores", {})
@@ -3940,6 +4154,15 @@ def pg_clientes():
                 placeholder="Selecciona una comuna" if reg_sel else "Selecciona una región primero",
                 disabled=not bool(reg_sel),
             )
+        st.multiselect(
+            "Asociar proyectos pendientes y agendar bloques (opcional)",
+            options=list(opts_proy_pend.keys()),
+            key="nc_proyectos_asoc",
+            format_func=lambda pid: opts_proy_pend.get(pid, str(pid)),
+            placeholder="Selecciona proyectos pendientes para asociar y distribuir en tu horario laboral"
+            if opts_proy_pend else "No hay proyectos pendientes sin cliente o sin bloques",
+            disabled=not bool(opts_proy_pend),
+        )
         st.button("Registrar cliente", type="primary", icon=":material/add:", on_click=registrar_cliente, key="btn_reg_cli")
 
     with st.container(key="panel_filtros_cli"):
