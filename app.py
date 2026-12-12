@@ -508,7 +508,7 @@ def formato_rango_horario(h_ini: str | None, h_fin: str | None, fallback_todo_di
 def formato_rango_bloqueo(h_ini: str | None, h_fin: str | None) -> str:
     hi = (h_ini or "").strip()
     hf = (h_fin or "").strip()
-    if (not hi and not hf) or (hi.startswith("00:00") and hf.startswith("00:00")):
+    if (not hi and not hf) or (hi.startswith("00:00") and (not hf or hf.startswith("00:00"))):
         return "Todo el día"
     return formato_rango_horario(hi, hf, fallback_todo_dia=True)
 
@@ -555,23 +555,51 @@ def limpia_rut_admin(s: str | None) -> str:
     return re.sub(r"[^0-9kK]", "", _a_texto(s).upper())
 
 
+def _calcular_dv_rut(cuerpo_num: str) -> str:
+    suma = 0
+    factor = 2
+    for dig in reversed(cuerpo_num):
+        suma += int(dig) * factor
+        factor = 2 if factor == 7 else factor + 1
+    resto = 11 - (suma % 11)
+    if resto == 11:
+        return "0"
+    if resto == 10:
+        return "K"
+    return str(resto)
+
+
 def parsear_rut_chileno(rut_raw: str | None) -> str | None:
-    limpio_rut = re.sub(r"[^0-9kK]", "", _a_texto(rut_raw).upper())
-    if len(limpio_rut) < 8 or len(limpio_rut) > 10:
+    raw = _a_texto(rut_raw).upper()
+    if not raw or re.search(r"[^0-9K.\-\s]", raw):
+        return None
+    limpio_rut = re.sub(r"[^0-9K]", "", raw)
+    if len(limpio_rut) < 8 or len(limpio_rut) > 9:
         return None
     cuerpo, dv = limpio_rut[:-1], limpio_rut[-1]
     if not cuerpo.isdigit() or not re.fullmatch(r"[0-9K]", dv):
         return None
-    return norm_rut(limpio_rut)
+    cuerpo_int = int(cuerpo)
+    if cuerpo_int < 1_000_000 or cuerpo_int > 99_999_999:
+        return None
+    if _calcular_dv_rut(str(cuerpo_int)) != dv:
+        return None
+    cuerpo_fmt = f"{cuerpo_int:,}".replace(",", ".")
+    return f"{cuerpo_fmt}-{dv}"
 
 
 def formato_rut_con_puntos_y_guion(s: str | None) -> str | None:
     txt = _a_texto(s).upper()
-    if not re.fullmatch(r"\d{1,3}(?:\.\d{3}){2}-[0-9K]", txt):
+    if not re.fullmatch(r"\d{1,2}\.\d{3}\.\d{3}-[0-9K]", txt):
         return None
     cuerpo, dv = txt.split("-", 1)
     cuerpo_num = cuerpo.replace(".", "")
-    cuerpo_fmt = f"{int(cuerpo_num):,}".replace(",", ".")
+    cuerpo_int = int(cuerpo_num)
+    if cuerpo_int < 1_000_000 or cuerpo_int > 99_999_999:
+        return None
+    if _calcular_dv_rut(str(cuerpo_int)) != dv:
+        return None
+    cuerpo_fmt = f"{cuerpo_int:,}".replace(",", ".")
     return f"{cuerpo_fmt}-{dv}"
 
 
@@ -796,7 +824,8 @@ def hoy_agenda() -> date:
 
 
 def codigo_proyecto(idp) -> str:
-    return f"NX-{int(idp):03d}"
+    idp_i = entero(idp)
+    return f"PRJ-{idp_i:03d}" if idp_i is not None else "PRJ"
 
 
 def _fecha_ag(v):
@@ -1340,7 +1369,26 @@ def avance_por_etapa(idp: int | None, estado_norm: str, pe_df: pd.DataFrame, eta
             "orden": ord_i,
             "fecha_etapa": limpio(r.get("fecha_etapa")),
         })
-    hist = pd.DataFrame(filas).sort_values(["orden", "fecha_etapa"], ascending=[True, True], na_position="last")
+    hist = (
+        pd.DataFrame(filas)
+        .sort_values(["orden", "fecha_etapa"], ascending=[True, True], na_position="last")
+        .reset_index(drop=True)
+    )
+    hoy = hoy_agenda()
+    prev_fecha: date | None = None
+    fechas_norm: list[str | None] = []
+    for f_raw in hist["fecha_etapa"].tolist():
+        f_dt = _fecha_ag(f_raw)
+        if f_dt is not None:
+            if f_dt > hoy:
+                f_dt = hoy
+            if prev_fecha is not None and f_dt < prev_fecha:
+                f_dt = prev_fecha
+            prev_fecha = f_dt
+            fechas_norm.append(f_dt.isoformat())
+        else:
+            fechas_norm.append(None)
+    hist["fecha_etapa"] = fechas_norm
     ultima = hist.iloc[-1]
     avance_calc = 100.0 if estado_norm == ESTADO_TERMINADO else float(min(100.0, (max_ord / total_etapas) * 100.0))
     return str(ultima["etapa"]), avance_calc, hist
@@ -1381,7 +1429,7 @@ def sincronizar_estado_por_etapas(idp: int, orden_max: int):
         if orden_max >= len(ETAPAS_PROYECTO):
             sb().table("proyecto").update({
                 "estado_proyecto": ESTADO_TERMINADO,
-                "fecha_termino_real": date.today().isoformat(),
+                "fecha_termino_real": hoy_agenda().isoformat(),
             }).eq("id_proyecto", idp).execute()
             limpiar_sesiones_proyecto_finalizado(idp)
         elif orden_max >= 1:
@@ -1435,10 +1483,10 @@ def proyectos_df() -> pd.DataFrame:
         est = norm_estado(r["estado_proyecto"])
         et_nom, av_et, hist = avance_por_etapa(idp, est, pe, etapas_id)
         max_ord = int(hist["orden"].max()) if not hist.empty else 0
-        if max_ord >= len(ETAPAS_PROYECTO):
+        if max_ord >= len(ETAPAS_PROYECTO) or est == ESTADO_TERMINADO:
             est = ESTADO_TERMINADO
             av_et = 100.0
-        elif max_ord >= 2 and est == ESTADO_POR_INICIAR:
+        elif (max_ord >= 1 or av_et > 0) and est == ESTADO_POR_INICIAR:
             est = ESTADO_EN_CURSO
 
         pres_base = float(pd.to_numeric(r.get("presupuesto"), errors="coerce") or 0.0)
@@ -2120,9 +2168,63 @@ def valida_correo(s: str) -> bool:
     return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", _a_texto(s)))
 
 
+def normalizar_telefono_cl(tel: str | None) -> str | None:
+    digs = re.sub(r"\D", "", _a_texto(tel))
+    if not digs:
+        return None
+    if digs.startswith("0056"):
+        digs = digs[2:]
+    if len(digs) == 11 and digs.startswith("56"):
+        local = digs[2:]
+    elif len(digs) == 12 and digs.startswith("560"):
+        local = digs[3:]
+    elif len(digs) == 10 and digs.startswith("0"):
+        local = digs[1:]
+    elif len(digs) == 9:
+        local = digs
+    else:
+        return None
+    if len(local) != 9 or local[0] == "0":
+        return None
+    if local.startswith("9"):
+        return f"+56 9 {local[1:5]} {local[5:]}"
+    return f"+56 {local[:2]} {local[2:5]} {local[5:]}"
+
+
 def valida_telefono(s: str) -> bool:
-    d = re.sub(r"\D", "", _a_texto(s))
-    return 8 <= len(d) <= 12
+    return normalizar_telefono_cl(s) is not None
+
+
+def _clave_telefono(tel: str | None) -> str:
+    norm = normalizar_telefono_cl(tel)
+    if norm:
+        return re.sub(r"\D", "", norm)
+    return re.sub(r"\D", "", _a_texto(tel))
+
+
+def telefono_asignado_a_otro_cliente(
+    tel_norm: str | None,
+    id_cliente_actual: int | None = None,
+    rut_actual: str | None = None,
+) -> bool:
+    clave_obj = _clave_telefono(tel_norm)
+    if not clave_obj:
+        return False
+    try:
+        filas = sb().table("cliente").select("id_cliente, rut, telefono_cliente").execute().data or []
+    except Exception:  # noqa: BLE001
+        filas = consulta("cliente").to_dict("records")
+    rut_cmp_act = limpia_rut_cmp(rut_actual) if rut_actual else ""
+    for r in filas:
+        clave_r = _clave_telefono(r.get("telefono_cliente"))
+        if not clave_r or clave_r != clave_obj:
+            continue
+        if id_cliente_actual is not None and entero(r.get("id_cliente")) == id_cliente_actual:
+            continue
+        if rut_cmp_act and limpia_rut_cmp(r.get("rut")) == rut_cmp_act:
+            continue
+        return True
+    return False
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -2130,16 +2232,22 @@ def valida_telefono(s: str) -> bool:
 # ══════════════════════════════════════════════════════════════════════
 def resolver_correo_admin(identificador: str) -> tuple[str | None, dict]:
     txt = _a_texto(identificador)
+    if not txt:
+        return None, {}
     if "@" in txt:
+        if not valida_correo(txt):
+            return None, {}
         mail = txt.lower()
     else:
-        rut_norm = norm_rut(txt)
-        rut_cmp = limpia_rut_admin(txt)
+        rut_norm = parsear_rut_chileno(txt)
+        if not rut_norm:
+            return None, {}
+        rut_cmp = limpia_rut_cmp(rut_norm)
         mail = None
         try:
             adm_rows = sb().table("administrador").select("*").execute().data or []
             for r in adm_rows:
-                r_rut = limpia_rut_admin(r.get("rut"))
+                r_rut = limpia_rut_cmp(r.get("rut"))
                 if r_rut and r_rut == rut_cmp:
                     mail = _a_texto(r.get("correo")).lower() or None
                     break
@@ -2151,6 +2259,8 @@ def resolver_correo_admin(identificador: str) -> tuple[str | None, dict]:
 
 
 def login_admin(identificador: str, clave: str) -> bool:
+    if not _a_texto(identificador) or not (clave or ""):
+        return False
     correo, extra = resolver_correo_admin(identificador)
     if not correo:
         return False
@@ -2256,10 +2366,23 @@ def pg_login(rol: str):
     es_admin = rol == "admin"
     k_correo = f"li_correo_{rol}"
     k_clave = f"li_clave_{rol}"
+    k_intentos = f"_login_intentos_{rol}"
+    k_bloqueo = f"_login_bloqueo_hasta_{rol}"
+
+    ahora = datetime.now()
+    bloqueo_hasta = ss.get(k_bloqueo)
+    segundos_restantes = (
+        int(math.ceil((bloqueo_hasta - ahora).total_seconds()))
+        if isinstance(bloqueo_hasta, datetime) and bloqueo_hasta > ahora
+        else 0
+    )
+    if bloqueo_hasta is not None and segundos_restantes <= 0:
+        ss[k_bloqueo] = None
+        ss[k_intentos] = 0
 
     cabecera_auth()
     error = ss.get("login_error") == rol
-    if error:
+    if error or segundos_restantes > 0:
         st.markdown(css_errores({k_correo: 1, k_clave: 1}), unsafe_allow_html=True)
 
     with st.container(key="card_login"):
@@ -2275,7 +2398,7 @@ def pg_login(rol: str):
                 '<span class="eb">ACCESO DE CLIENTE</span><h2>Tu espacio te espera</h2>'
                 '<p>Ingresa tu RUT para consultar tus proyectos y avances.</p></div>'
             )
-        dos_p = ":" if error else ""
+        dos_p = ":" if (error or segundos_restantes > 0) else ""
         with st.form(f"form_login_{rol}"):
             if es_admin:
                 ident = st.text_input(
@@ -2293,27 +2416,50 @@ def pg_login(rol: str):
                     placeholder="Ej: 12.345.678-9",
                 )
                 clave = ""
-            if error:
+            if segundos_restantes > 0:
+                texto_blq = (
+                    f"Has superado el límite de 5 intentos fallidos. "
+                    f"Intenta nuevamente en {segundos_restantes} segundo(s)."
+                )
+                md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto_blq)}</span></div>')
+            elif error:
                 texto = (
                     "RUT o contraseña inválidos. Revise sus credenciales."
                     if es_admin else
                     "Ingresa un RUT válido con puntos y guion (Ej: 12.345.678-9) registrado en el sistema."
                 )
+                intentos_act = int(ss.get(k_intentos, 0))
+                restantes = max(0, 5 - intentos_act)
+                if 0 < intentos_act < 5:
+                    texto = f"{texto} (Te quedan {restantes} intento(s))."
                 md(f'<div class="err-login">{svg("alert", 18)}<span>{esc(texto)}</span></div>')
-            enviar = st.form_submit_button("Acceder a mi espacio", type="primary",
-                                           icon=":material/arrow_forward:", use_container_width=True)
+            enviar = st.form_submit_button(
+                "Acceder a mi espacio",
+                type="primary",
+                icon=":material/arrow_forward:",
+                use_container_width=True,
+                disabled=segundos_restantes > 0,
+            )
         st.button("Volver al inicio", icon=":material/arrow_back:", on_click=ir, args=("inicio",),
                   key="volver_inicio", use_container_width=True)
         if es_admin:
             md(f'<div class="aviso-acceso">{svg("lock", 14)}Acceso exclusivo para personal autorizado.</div>')
 
     if enviar:
+        if segundos_restantes > 0:
+            st.rerun()
         ok = login_admin(ident or "", clave or "") if es_admin else login_cliente(ident or "")
         if ok:
+            ss[k_intentos] = 0
+            ss[k_bloqueo] = None
             ss["login_error"] = None
             ss["pantalla"] = "dashboard" if es_admin else "cliente_inicio"
             invalidar()
         else:
+            intentos_nuevo = int(ss.get(k_intentos, 0)) + 1
+            ss[k_intentos] = intentos_nuevo
+            if intentos_nuevo >= 5:
+                ss[k_bloqueo] = datetime.now() + timedelta(seconds=60)
             ss["login_error"] = rol
         st.rerun()
     pie_auth(con_pie=es_admin)
@@ -2380,11 +2526,12 @@ def lista_proyectos(df: pd.DataFrame):
     for r in df.to_dict("records"):
         av = float(r["avance"])
         et_txt = limpio(r.get("etapa_actual"))
+        cod = codigo_proyecto(r.get("id_proyecto"))
         sub_proy = esc(r["cliente"]) + (f" · {esc(et_txt)}" if et_txt else "")
         rec_val = float(r.get("presupuesto_reconocido") or 0.0)
         pres_sub = f'<div class="sub">Reconocido: {clp(rec_val)}</div>' if rec_val > 0 else ""
         filas += (
-            f'<div class="fila cols-proy"><div><div class="nom">{esc(r["nombre_proyecto"])}</div>'
+            f'<div class="fila cols-proy"><div><div class="nom"><span class="proy-code">{esc(cod)}</span>{esc(r["nombre_proyecto"])}</div>'
             f'<div class="sub">{sub_proy}</div></div>'
             f'<div>{esc(limpio(r["tipo_proyecto"]) or "—")}</div>'
             f'<div>{badge_estado(r["estado"])}</div><div>{badge_prioridad(r["prioridad_proyecto"])}</div>'
@@ -2476,103 +2623,129 @@ def parsear_presupuesto(texto):
 
 def registrar_proyecto():
     s = ss
-    err: dict[str, str] = {}
-    tipo = s.get("f_tipo")
-    if not (s.get("f_nombre") or "").strip():
-        err["f_nombre"] = "Ingresa el nombre del proyecto."
-    if not (s.get("f_objetivo") or "").strip():
-        err["f_objetivo"] = "Describe el objetivo del proyecto."
-    for k in ("f_tipo", "f_prioridad", "f_frecuencia", "f_urgencia", "f_estado"):
-        if s.get(k) is None:
-            err[k] = "Selecciona una opción."
-    if es_tipo(tipo, "continuidad") and s.get("f_origen") is None:
-        err["f_origen"] = "Selecciona una opción."
-    if s.get("f_inicio") is None:
-        err["f_inicio"] = "Selecciona la fecha de inicio."
-    if s.get("f_inicio") and s.get("f_termino") and s["f_termino"] < s["f_inicio"]:
-        err["f_termino"] = "La fecha de entrega no puede ser anterior a la fecha de inicio."
-    presupuesto, e_pres = parsear_presupuesto(s.get("f_presupuesto", ""))
-    if not (s.get("f_presupuesto") or "").strip():
-        err["f_presupuesto"] = "Ingresa el presupuesto del proyecto."
-    elif e_pres:
-        err["f_presupuesto"] = e_pres
-
-    s["errores"] = err
-    if err:
-        s["resultado"] = None
+    if s.get("_enviando_proyecto"):
         return
-
-    crit_vals = [s.get(k) for k in ("f_frecuencia", "f_impacto", "f_urgencia", "f_factibilidad")]
-    puntaje = sum(x for x in crit_vals if x is not None) if any(x is not None for x in crit_vals) else None
-
-    etapa_sel = s.get("f_etapa_ini") or "Entrevista"
-    orden_sel = next((ord_i for ord_i, nom in ETAPAS_PROYECTO if nom == etapa_sel), 1)
-    estado_final = norm_estado(s["f_estado"])
-    if orden_sel >= len(ETAPAS_PROYECTO):
-        estado_final = ESTADO_TERMINADO
-    elif orden_sel >= 2 and estado_final == ESTADO_POR_INICIAR:
-        estado_final = ESTADO_EN_CURSO
-
-    payload = {
-        "id_cliente": entero(s.get("f_cliente")),
-        "id_proyecto_origen": entero(s.get("f_origen")) if es_tipo(tipo, "continuidad") else None,
-        "nombre_proyecto": s["f_nombre"].strip(),
-        "objetivo": s["f_objetivo"].strip(),
-        "tipo_proyecto": tipo,
-        "prioridad_proyecto": s["f_prioridad"],
-        "frecuencia": entero(s.get("f_frecuencia")),
-        "impacto": entero(s.get("f_impacto")),
-        "urgencia": entero(s.get("f_urgencia")),
-        "factibilidad": entero(s.get("f_factibilidad")),
-        "puntaje_prioridad": puntaje,
-        "estado_proyecto": estado_final,
-        "fecha_inicio": s["f_inicio"].isoformat(),
-        "fecha_termino_estimada": s["f_termino"].isoformat() if s.get("f_termino") else None,
-        "fecha_termino_real": date.today().isoformat() if estado_final == ESTADO_TERMINADO else None,
-        "presupuesto": presupuesto,
-    }
+    s["_enviando_proyecto"] = True
     try:
-        res_ins = sb().table("proyecto").insert(payload).execute()
-        fila_creada = (res_ins.data or [{}])[0]
-        nuevo_id_proy = entero(fila_creada.get("id_proyecto"))
-        if nuevo_id_proy is not None:
-            _, por_nom = mapa_etapas()
-            filas_et = []
-            for ord_i, nom_et in ETAPAS_PROYECTO:
-                if ord_i <= orden_sel:
-                    ide = por_nom.get(nom_et.lower()) or ord_i
-                    filas_et.append({
-                        "id_proyecto": nuevo_id_proy,
-                        "id_etapa": ide,
-                        "fecha_etapa": s["f_inicio"].isoformat(),
-                    })
-            if filas_et:
-                try:
-                    sb().table("proyecto_etapa").insert(filas_et).execute()
-                except Exception:  # noqa: BLE001
-                    pass
+        err: dict[str, str] = {}
+        tipo = s.get("f_tipo")
+        if not (s.get("f_nombre") or "").strip():
+            err["f_nombre"] = "Ingresa el nombre del proyecto."
+        if not (s.get("f_objetivo") or "").strip():
+            err["f_objetivo"] = "Describe el objetivo del proyecto."
+        for k in ("f_tipo", "f_prioridad", "f_frecuencia", "f_urgencia", "f_estado"):
+            if s.get(k) is None:
+                err[k] = "Selecciona una opción."
+        if es_tipo(tipo, "continuidad") and s.get("f_origen") is None:
+            err["f_origen"] = "Selecciona una opción."
+        if s.get("f_inicio") is None:
+            err["f_inicio"] = "Selecciona la fecha de inicio."
+        if s.get("f_inicio") and s.get("f_termino") and s["f_termino"] < s["f_inicio"]:
+            err["f_termino"] = "La fecha de entrega no puede ser anterior a la fecha de inicio."
+        presupuesto, e_pres = parsear_presupuesto(s.get("f_presupuesto", ""))
+        if not (s.get("f_presupuesto") or "").strip():
+            err["f_presupuesto"] = "Ingresa el presupuesto del proyecto."
+        elif e_pres:
+            err["f_presupuesto"] = e_pres
 
-        res_agenda = None
-        if nuevo_id_proy is not None:
-            if estado_final == ESTADO_TERMINADO:
-                limpiar_sesiones_proyecto_finalizado(nuevo_id_proy)
-            else:
-                res_agenda = agendar_proyectos([nuevo_id_proy])
+        id_cli_nuevo = entero(s.get("f_cliente"))
+        nom_nuevo = (s.get("f_nombre") or "").strip()
+        if not err and nom_nuevo:
+            try:
+                existentes = sb().table("proyecto").select("id_proyecto, id_cliente, nombre_proyecto").execute().data or []
+            except Exception:  # noqa: BLE001
+                existentes = consulta("proyecto").to_dict("records")
+            nom_cmp = nom_nuevo.lower()
+            for ex in existentes:
+                if entero(ex.get("id_cliente")) == id_cli_nuevo and _a_texto(ex.get("nombre_proyecto")).lower() == nom_cmp:
+                    err["f_nombre"] = (
+                        "Ya existe un proyecto con ese nombre para este cliente."
+                        if id_cli_nuevo is not None
+                        else "Ya existe un proyecto personal con ese nombre."
+                    )
+                    break
 
-        fila_sheet = {**payload, "tipo_registro": "proyecto", "id_registro": nuevo_id_proy or "", "nombre": payload["nombre_proyecto"]}
-        ok_sheet, msg_sheet = guardar_en_planilla_automatico("planilla", fila_sheet)
+        s["errores"] = err
+        if err:
+            s["resultado"] = None
+            return
 
-        partes_msg = ["¡Listo! El proyecto se registró correctamente."]
-        if res_agenda and res_agenda[1]:
-            partes_msg.append(res_agenda[1])
-        if msg_sheet:
-            partes_msg.append(msg_sheet)
+        crit_vals = [s.get(k) for k in ("f_frecuencia", "f_impacto", "f_urgencia", "f_factibilidad")]
+        puntaje = sum(x for x in crit_vals if x is not None) if any(x is not None for x in crit_vals) else None
 
-        invalidar()
-        limpiar_registro()
-        s["resultado"] = ("ok" if ok_sheet else "aviso", " ".join(partes_msg))
-    except Exception:  # noqa: BLE001
-        s["resultado"] = ("error", "No pudimos registrar el proyecto en este momento. Revisa los datos e inténtalo nuevamente.")
+        etapa_sel = s.get("f_etapa_ini") or "Entrevista"
+        orden_sel = next((ord_i for ord_i, nom in ETAPAS_PROYECTO if nom == etapa_sel), 1)
+        estado_final = norm_estado(s["f_estado"])
+        if orden_sel >= len(ETAPAS_PROYECTO):
+            estado_final = ESTADO_TERMINADO
+        elif orden_sel >= 1 and estado_final == ESTADO_POR_INICIAR:
+            estado_final = ESTADO_EN_CURSO
+
+        hoy = hoy_agenda()
+        fecha_etapa_ini = min(s["f_inicio"], hoy).isoformat()
+
+        payload = {
+            "id_cliente": id_cli_nuevo,
+            "id_proyecto_origen": entero(s.get("f_origen")) if es_tipo(tipo, "continuidad") else None,
+            "nombre_proyecto": nom_nuevo,
+            "objetivo": s["f_objetivo"].strip(),
+            "tipo_proyecto": tipo,
+            "prioridad_proyecto": s["f_prioridad"],
+            "frecuencia": entero(s.get("f_frecuencia")),
+            "impacto": entero(s.get("f_impacto")),
+            "urgencia": entero(s.get("f_urgencia")),
+            "factibilidad": entero(s.get("f_factibilidad")),
+            "puntaje_prioridad": puntaje,
+            "estado_proyecto": estado_final,
+            "fecha_inicio": s["f_inicio"].isoformat(),
+            "fecha_termino_estimada": s["f_termino"].isoformat() if s.get("f_termino") else None,
+            "fecha_termino_real": hoy.isoformat() if estado_final == ESTADO_TERMINADO else None,
+            "presupuesto": presupuesto,
+        }
+        try:
+            res_ins = sb().table("proyecto").insert(payload).execute()
+            fila_creada = (res_ins.data or [{}])[0]
+            nuevo_id_proy = entero(fila_creada.get("id_proyecto"))
+            if nuevo_id_proy is not None:
+                _, por_nom = mapa_etapas()
+                filas_et = []
+                for ord_i, nom_et in ETAPAS_PROYECTO:
+                    if ord_i <= orden_sel:
+                        ide = por_nom.get(nom_et.lower()) or ord_i
+                        filas_et.append({
+                            "id_proyecto": nuevo_id_proy,
+                            "id_etapa": ide,
+                            "fecha_etapa": fecha_etapa_ini,
+                        })
+                if filas_et:
+                    try:
+                        sb().table("proyecto_etapa").insert(filas_et).execute()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            res_agenda = None
+            if nuevo_id_proy is not None:
+                if estado_final == ESTADO_TERMINADO:
+                    limpiar_sesiones_proyecto_finalizado(nuevo_id_proy)
+                else:
+                    res_agenda = agendar_proyectos([nuevo_id_proy])
+
+            fila_sheet = {**payload, "tipo_registro": "proyecto", "id_registro": nuevo_id_proy or "", "nombre": payload["nombre_proyecto"]}
+            ok_sheet, msg_sheet = guardar_en_planilla_automatico("planilla", fila_sheet)
+
+            partes_msg = ["¡Listo! El proyecto se registró correctamente."]
+            if res_agenda and res_agenda[1]:
+                partes_msg.append(res_agenda[1])
+            if msg_sheet:
+                partes_msg.append(msg_sheet)
+
+            invalidar()
+            limpiar_registro()
+            s["resultado"] = ("ok" if ok_sheet else "aviso", " ".join(partes_msg))
+        except Exception:  # noqa: BLE001
+            s["resultado"] = ("error", "No pudimos registrar el proyecto en este momento. Revisa los datos e inténtalo nuevamente.")
+    finally:
+        s["_enviando_proyecto"] = False
 
 
 def pg_registrar():
@@ -2613,22 +2786,22 @@ def pg_registrar():
             selectbox_op("Cliente (opcional para proyectos personales).", "f_cliente", clientes,
                          "Selecciona un cliente registrado", lambda i: clientes.get(i, str(i)))
         with b:
-            st.text_input("Nombre del proyecto :gray[*]", key="f_nombre", placeholder="Ingresa el nombre del proyecto")
+            st.text_input("Nombre del proyecto *", key="f_nombre", placeholder="Ingresa el nombre del proyecto")
             mensaje_error("f_nombre")
 
-        st.text_area("Objetivo del proyecto*", key="f_objetivo", height=88,
+        st.text_area("Objetivo del proyecto *", key="f_objetivo", height=88,
                      placeholder="Describe el propósito del proyecto y el resultado que se espera alcanzar")
         mensaje_error("f_objetivo")
 
         tipo_actual = ss.get("f_tipo", "Aplicación web")
         a, b, c3 = st.columns(3)
         with a:
-            st.selectbox("Tipo de proyecto :gray[*]", TIPOS_PROYECTO, key="f_tipo", index=0)
+            st.selectbox("Tipo de proyecto *", TIPOS_PROYECTO, key="f_tipo", index=0)
             mensaje_error("f_tipo")
         with b:
-            selectbox_op("Prioridad del proyecto :gray[*]", "f_prioridad", PRIORIDADES, "Selecciona una opción")
+            selectbox_op("Prioridad del proyecto *", "f_prioridad", PRIORIDADES, "Selecciona una opción")
         with c3:
-            selectbox_op("Frecuencia :gray[*]", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+            selectbox_op("Frecuencia *", "f_frecuencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
 
         a, b, c3, d = st.columns([288, 248, 248, 248])
         with a:
@@ -2638,7 +2811,7 @@ def pg_registrar():
         with b:
             selectbox_op("Impacto (opcional)", "f_impacto", ESCALA_1_5, "Selecciona un valor del 1 al 5")
         with c3:
-            selectbox_op("Urgencia :gray[*]", "f_urgencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
+            selectbox_op("Urgencia *", "f_urgencia", ESCALA_1_5, "Selecciona un valor del 1 al 5")
         with d:
             selectbox_op("Factibilidad (opcional)", "f_factibilidad", ESCALA_1_5, "Selecciona un valor del 1 al 5")
 
@@ -2663,7 +2836,7 @@ def pg_registrar():
            '<div class="sec-sub">Establece el período de trabajo y el importe previsto.</div></div>')
         a, b = st.columns(2)
         with a:
-            st.date_input("Fecha de inicio :gray[*]", key="f_inicio", value=date.today(), format="DD/MM/YYYY")
+            st.date_input("Fecha de inicio *", key="f_inicio", value=date.today(), format="DD/MM/YYYY")
             mensaje_error("f_inicio")
         with b:
             st.date_input("Fecha de entrega", key="f_termino", value=None, format="DD/MM/YYYY")
@@ -2681,8 +2854,15 @@ def pg_registrar():
         with b1:
             st.button("Cancelar", key="btn_cancelar", use_container_width=True, on_click=cancelar_registro)
         with b2:
-            st.button("Registrar proyecto", key="btn_registrar", type="primary", icon=":material/add:",
-                      use_container_width=True, on_click=registrar_proyecto)
+            st.button(
+                "Registrar proyecto",
+                key="btn_registrar",
+                type="primary",
+                icon=":material/add:",
+                use_container_width=True,
+                on_click=registrar_proyecto,
+                disabled=bool(ss.get("_enviando_proyecto", False)),
+            )
     pie_admin()
 
 
@@ -2976,11 +3156,30 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
 
     clientes_db = consulta("cliente")
     rut_a_id_cliente: dict[str, int] = {}
+    tel_a_rut: dict[str, str] = {}
     for r in clientes_db.to_dict("records"):
         idc_db = entero(r.get("id_cliente"))
         rut_db = limpia_rut_cmp(r.get("rut"))
         if idc_db is not None and rut_db:
             rut_a_id_cliente[rut_db] = idc_db
+        tel_clv = _clave_telefono(r.get("telefono_cliente"))
+        if tel_clv and rut_db:
+            tel_a_rut[tel_clv] = rut_db
+
+    try:
+        proys_db = sb().table("proyecto").select("id_proyecto, id_cliente, nombre_proyecto").execute().data or []
+    except Exception:  # noqa: BLE001
+        proys_db = consulta("proyecto").to_dict("records")
+    proyectos_por_id: set[int] = set()
+    proyectos_por_clave: dict[tuple[int | None, str], int] = {}
+    for r in proys_db:
+        idp_db = entero(r.get("id_proyecto"))
+        if idp_db is None:
+            continue
+        proyectos_por_id.add(idp_db)
+        clave_p = (entero(r.get("id_cliente")), _a_texto(r.get("nombre_proyecto")).lower())
+        if clave_p[1] and clave_p not in proyectos_por_clave:
+            proyectos_por_clave[clave_p] = idp_db
 
     procesados = 0
     errores: list[str] = []
@@ -3017,7 +3216,8 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
             nombre = _a_texto(nom_cli_col or nom_col)
             correo = _a_texto(fila.get("correo_cliente") or fila.get("correo"))
             empresa = _a_texto(fila.get("nombre_empresa") or fila.get("empresa")) or None
-            tel = _a_texto(fila.get("telefono_cliente") or fila.get("telefono")) or None
+            tel_raw = _a_texto(fila.get("telefono_cliente") or fila.get("telefono"))
+            tel = normalizar_telefono_cl(tel_raw) if tel_raw else None
             region = _a_texto(fila.get("region_cliente") or fila.get("region")) or None
             comuna = _a_texto(fila.get("comuna_cliente") or fila.get("comuna")) or None
 
@@ -3027,8 +3227,19 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
                 continue
             if correo and not valida_correo(correo):
                 correo = None
-            if tel and not valida_telefono(tel):
-                tel = None
+            rut_cmp_cli = limpia_rut_cmp(rut_formateado)
+            if tel:
+                tel_clv = _clave_telefono(tel)
+                dueno_tel = tel_a_rut.get(tel_clv)
+                if dueno_tel and dueno_tel != rut_cmp_cli:
+                    errores.append(
+                        f"[{origen_nombre}] Fila {idx + 2}: el teléfono {tel} ya está asignado a otro cliente."
+                    )
+                    continue
+                for k_old, r_old in list(tel_a_rut.items()):
+                    if r_old == rut_cmp_cli and k_old != tel_clv:
+                        tel_a_rut.pop(k_old, None)
+                tel_a_rut[tel_clv] = rut_cmp_cli
             if comuna and region and comuna not in COMUNAS_POR_REGION.get(region, []):
                 comuna = None
 
@@ -3044,7 +3255,7 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
                 }, on_conflict="rut").execute()
                 idc_guardado = entero(((res_cli.data or [{}])[0]).get("id_cliente")) or _buscar_id_cliente_por_rut(rut_formateado, {})
                 if idc_guardado is not None:
-                    rut_a_id_cliente[limpia_rut_cmp(rut_formateado)] = idc_guardado
+                    rut_a_id_cliente[rut_cmp_cli] = idc_guardado
                 procesados += 1
             except Exception as e:  # noqa: BLE001
                 errores.append(f"[{origen_nombre}] Fila {idx + 2}: no se pudo guardar cliente ({e}).")
@@ -3092,13 +3303,28 @@ def _importar_dataframe_a_bd(df: pd.DataFrame, origen_nombre: str) -> tuple[int,
                 "presupuesto": pres_val,
             }
             try:
-                idp_sheet = entero(fila.get("id_registro") or fila.get("id_proyecto"))
-                if idp_sheet is not None:
+                idp_raw = _a_texto(fila.get("id_registro") or fila.get("id_proyecto"))
+                m_cod = re.fullmatch(r"(?:PRJ|NX)-(\d+)", idp_raw.upper()) if idp_raw else None
+                idp_sheet = int(m_cod.group(1)) if m_cod else entero(idp_raw)
+                clave_proy = (idc_proy, nom.lower())
+                idp_destino = None
+                if idp_sheet is not None and idp_sheet in proyectos_por_id:
+                    idp_destino = idp_sheet
+                elif clave_proy in proyectos_por_clave:
+                    idp_destino = proyectos_por_clave[clave_proy]
+
+                if idp_destino is not None:
+                    res_up = sb().table("proyecto").update(payload).eq("id_proyecto", idp_destino).execute()
+                    idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_destino
+                elif idp_sheet is not None:
                     res_up = sb().table("proyecto").upsert({**payload, "id_proyecto": idp_sheet}, on_conflict="id_proyecto").execute()
+                    idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_sheet
                 else:
                     res_up = sb().table("proyecto").insert(payload).execute()
-                idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto")) or idp_sheet
+                    idp_saved = entero(((res_up.data or [{}])[0]).get("id_proyecto"))
                 if idp_saved is not None:
+                    proyectos_por_id.add(idp_saved)
+                    proyectos_por_clave[clave_proy] = idp_saved
                     if est == ESTADO_TERMINADO:
                         limpiar_sesiones_proyecto_finalizado(idp_saved)
                     else:
@@ -3262,7 +3488,8 @@ def limpiar_filtros(prefijo: str):
 
 
 def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
-    _, por_nom = mapa_etapas()
+    etapas_id, por_nom = mapa_etapas()
+    hoy = hoy_agenda()
     try:
         if ya_completada:
             ids_a_borrar = []
@@ -3272,28 +3499,134 @@ def toggle_etapa_proyecto(id_proy: int, orden_etapa: int, ya_completada: bool):
                     ids_a_borrar.append(ide)
             if ids_a_borrar:
                 sb().table("proyecto_etapa").delete().eq("id_proyecto", id_proy).in_("id_etapa", ids_a_borrar).execute()
-            nuevo_max = orden_etapa - 1
+            restantes = (
+                sb().table("proyecto_etapa")
+                .select("id_proyecto_etapa, id_etapa, fecha_etapa")
+                .eq("id_proyecto", id_proy)
+                .execute()
+                .data
+                or []
+            )
+            ord_rows = []
+            for r in restantes:
+                ide_r = entero(r.get("id_etapa"))
+                ord_r = etapas_id.get(ide_r, (f"Etapa {ide_r}", ide_r or 1))[1]
+                ord_rows.append((ord_r, entero(r.get("id_proyecto_etapa")), _fecha_ag(r.get("fecha_etapa"))))
+            ord_rows.sort(key=lambda x: x[0])
+            prev_f: date | None = None
+            for _, id_pe, f_r in ord_rows:
+                if f_r is None:
+                    continue
+                f_adj = min(f_r, hoy)
+                if prev_f is not None and f_adj < prev_f:
+                    f_adj = prev_f
+                prev_f = f_adj
+                if id_pe is not None and f_adj != f_r:
+                    sb().table("proyecto_etapa").update({"fecha_etapa": f_adj.isoformat()}).eq("id_proyecto_etapa", id_pe).execute()
+            nuevo_max = max((x[0] for x in ord_rows), default=0)
         else:
-            existentes_df = sb().table("proyecto_etapa").select("id_etapa").eq("id_proyecto", id_proy).execute().data or []
-            existentes_ids = {entero(x.get("id_etapa")) for x in existentes_df}
+            existentes = (
+                sb().table("proyecto_etapa")
+                .select("id_proyecto_etapa, id_etapa, fecha_etapa")
+                .eq("id_proyecto", id_proy)
+                .execute()
+                .data
+                or []
+            )
+            por_id_ex: dict[int, tuple[int | None, date | None]] = {}
+            for x in existentes:
+                ide_x = entero(x.get("id_etapa"))
+                if ide_x is not None:
+                    por_id_ex[ide_x] = (entero(x.get("id_proyecto_etapa")), _fecha_ag(x.get("fecha_etapa")))
+
             nuevas = []
+            prev_f = None
+            max_ord_total = orden_etapa
             for ord_i, nom_et in ETAPAS_PROYECTO:
-                if ord_i <= orden_etapa:
-                    ide = por_nom.get(nom_et.lower()) or ord_i
-                    if ide not in existentes_ids:
-                        nuevas.append({
-                            "id_proyecto": id_proy,
-                            "id_etapa": ide,
-                            "fecha_etapa": date.today().isoformat(),
-                        })
+                ide = por_nom.get(nom_et.lower()) or ord_i
+                if ide in por_id_ex:
+                    max_ord_total = max(max_ord_total, ord_i)
+                    id_pe, f_ex = por_id_ex[ide]
+                    if f_ex is not None:
+                        f_adj = min(f_ex, hoy)
+                        if prev_f is not None and f_adj < prev_f:
+                            f_adj = prev_f
+                        prev_f = f_adj
+                        if id_pe is not None and f_adj != f_ex:
+                            sb().table("proyecto_etapa").update({"fecha_etapa": f_adj.isoformat()}).eq("id_proyecto_etapa", id_pe).execute()
+                elif ord_i <= orden_etapa:
+                    f_nueva = hoy if prev_f is None else min(hoy, max(hoy, prev_f))
+                    prev_f = f_nueva
+                    nuevas.append({
+                        "id_proyecto": id_proy,
+                        "id_etapa": ide,
+                        "fecha_etapa": f_nueva.isoformat(),
+                    })
             if nuevas:
                 sb().table("proyecto_etapa").insert(nuevas).execute()
-            nuevo_max = orden_etapa
+            nuevo_max = max_ord_total
 
         sincronizar_estado_por_etapas(id_proy, nuevo_max)
         invalidar()
     except Exception as e:  # noqa: BLE001
         st.error(f"No se pudo actualizar la etapa: {e}")
+
+
+def limpiar_proyectos_duplicados() -> tuple[str, str]:
+    try:
+        proys = _leer("proyecto", orden="id_proyecto")
+        grupos: dict[tuple[int | None, str], list[dict]] = {}
+        for r in proys:
+            idp = entero(r.get("id_proyecto"))
+            nom = _a_texto(r.get("nombre_proyecto")).lower()
+            if idp is None or not nom:
+                continue
+            clave = (entero(r.get("id_cliente")), nom)
+            grupos.setdefault(clave, []).append(r)
+
+        eliminados = 0
+        ids_validos_reagendar: list[int] = []
+        for grupo in grupos.values():
+            if len(grupo) <= 1:
+                continue
+            grupo.sort(key=lambda x: entero(x.get("id_proyecto")) or 0)
+            original = grupo[0]
+            id_orig = entero(original.get("id_proyecto"))
+            if id_orig is None:
+                continue
+            ids_dup = [entero(d.get("id_proyecto")) for d in grupo[1:] if entero(d.get("id_proyecto")) is not None]
+            if not ids_dup:
+                continue
+
+            try:
+                sb().table("proyecto").update({"id_proyecto_origen": id_orig}).in_("id_proyecto_origen", ids_dup).execute()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                sb().table("mensaje_contacto").update({"id_proyecto": id_orig}).in_("id_proyecto", ids_dup).execute()
+            except Exception:  # noqa: BLE001
+                pass
+            sb().table("sesion_programada").delete().in_("id_proyecto", ids_dup).execute()
+            sb().table("proyecto_etapa").delete().in_("id_proyecto", ids_dup).execute()
+            sb().table("proyecto").delete().in_("id_proyecto", ids_dup).execute()
+            eliminados += len(ids_dup)
+
+            est_orig = norm_estado(original.get("estado_proyecto"))
+            if est_orig != ESTADO_TERMINADO and _a_texto(original.get("estado_proyecto")).lower() != "cancelado":
+                ids_validos_reagendar.append(id_orig)
+
+        if eliminados == 0:
+            return "base", "No se encontraron proyectos duplicados para limpiar."
+
+        if ids_validos_reagendar:
+            agendar_proyectos(sorted(set(ids_validos_reagendar)))
+        invalidar()
+        return (
+            "ok",
+            f"Limpieza completada: se eliminaron {eliminados} proyecto(s) duplicado(s) y se reagendaron los registros originales.",
+        )
+    except Exception as e:  # noqa: BLE001
+        return "error", f"No se pudieron limpiar los proyectos duplicados: {e}"
 
 
 def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
@@ -3329,7 +3662,7 @@ def tarjeta_proyecto_etapas(r: dict, pe: pd.DataFrame, etapas_id: dict):
     else:
         subtitulo = f"{prio_txt} · {et_act}"
 
-    cod = f"PRJ-{idp:03d}" if idp is not None else "PRJ"
+    cod = codigo_proyecto(idp)
     pres_base = float(r["presupuesto_n"] or 0.0)
     pres_txt = clp(pres_base) if pres_base else "$0"
     rec_val = float(r.get("presupuesto_reconocido") or 0.0)
@@ -3401,6 +3734,10 @@ def pg_proyectos():
     n = {e: int((p["estado"] == e).sum()) for e in ESTADOS_FORM}
     encabezado("Proyectos", "Consulta, filtra por estado y actualiza las etapas de cada proyecto.")
 
+    if ss.get("proy_dup_msg"):
+        tipo_d, txt_d = ss.pop("proy_dup_msg")
+        banner("Proyectos", txt_d, tipo_d)
+
     opciones_tab = ["Todos", ESTADO_EN_CURSO, ESTADO_TERMINADO, ESTADO_POR_INICIAR]
     etiquetas_tab = {"Todos": f"Todos ({len(p)})"} | {e: f"{ETIQUETA_ESTADO[e]} ({n[e]})" for e in ESTADOS_FORM}
     sel_estado_tab = tabs("proy_estado_tab", opciones_tab, etiquetas_tab)
@@ -3411,7 +3748,11 @@ def pg_proyectos():
         tip = b.selectbox("Tipo de proyecto", sorted(p["tipo_proyecto"].dropna().unique()) or TIPOS_PROYECTO,
                           key="fp_tipo", index=None, placeholder="Todos")
         pri = c.selectbox("Prioridad", PRIORIDADES, key="fp_prioridad", index=None, placeholder="Todas")
-        st.button("Limpiar filtros", key="fp_limpiar", on_click=limpiar_filtros, args=("fp_",))
+        fb1, fb2, _ = st.columns([1.2, 1.6, 4.2])
+        fb1.button("Limpiar filtros", key="fp_limpiar", on_click=limpiar_filtros, args=("fp_",), use_container_width=True)
+        if fb2.button("Limpiar duplicados", key="fp_limpiar_dups", icon=":material/cleaning_services:", use_container_width=True):
+            ss["proy_dup_msg"] = limpiar_proyectos_duplicados()
+            st.rerun()
 
     v = p
     if sel_estado_tab != "Todos":
@@ -3463,9 +3804,16 @@ def registrar_cliente():
     if not valida_correo(s.get("nc_correo", "")):
         err["nc_correo"] = "Ingresa un correo electrónico válido."
         campos_malos.append("Correo electrónico")
-    if s.get("nc_tel") and not valida_telefono(s["nc_tel"]):
-        err["nc_tel"] = "Ingresa un teléfono válido."
-        campos_malos.append("Teléfono")
+    tel_norm = None
+    tel_raw = (s.get("nc_tel") or "").strip()
+    if tel_raw:
+        tel_norm = normalizar_telefono_cl(tel_raw)
+        if not tel_norm:
+            err["nc_tel"] = "Ingresa un teléfono chileno válido (Ej: +56 9 1234 5678)."
+            campos_malos.append("Teléfono")
+        elif telefono_asignado_a_otro_cliente(tel_norm):
+            err["nc_tel"] = "Este teléfono ya está asignado a otro cliente."
+            campos_malos.append("Teléfono")
 
     s["errores"] = err
     if err:
@@ -3477,7 +3825,7 @@ def registrar_cliente():
         "nombre_cliente": s["nc_nombre"].strip(),
         "nombre_empresa": (s.get("nc_empresa") or "").strip() or None,
         "correo_cliente": s["nc_correo"].strip(),
-        "telefono_cliente": (s.get("nc_tel") or "").strip() or None,
+        "telefono_cliente": tel_norm,
         "region_cliente": s.get("nc_region"),
         "comuna_cliente": s.get("nc_comuna"),
     }
@@ -3877,45 +4225,87 @@ def pg_personal():
                     st.error("La fecha «Vigente hasta» no puede ser anterior a «Vigente desde».")
                 else:
                     try:
-                        filas_ht = [
-                            {
-                                "dia_semana": DIAS_MAP_1_7[d],
-                                "hora_inicio": hhi.strftime("%H:%M:%S"),
-                                "hora_fin": hhf.strftime("%H:%M:%S"),
-                                "vigente_desde": hv_desde.isoformat(),
-                                "vigente_hasta": hv_hasta.isoformat() if hv_hasta is not None else None,
-                                "activo": True,
-                            }
-                            for d in hdias_sel
-                        ]
-                        sb().table("horario_trabajo").insert(filas_ht).execute()
-                        invalidar()
-                        ss["pers_msg"] = ("ok", f"Horario laboral guardado correctamente ({', '.join(hdias_sel)}).")
-                        st.rerun()
+                        try:
+                            horarios_ex = sb().table("horario_trabajo").select("*").execute().data or []
+                        except Exception:  # noqa: BLE001
+                            horarios_ex = consulta("horario_trabajo").to_dict("records")
+                        nuevo_ini_m = hhi.hour * 60 + hhi.minute
+                        nuevo_fin_m = hhf.hour * 60 + hhf.minute
+                        n_vd = hv_desde or date.min
+                        n_vh = hv_hasta or date.max
+                        cruces: list[str] = []
+                        for d in hdias_sel:
+                            ds_num = DIAS_MAP_1_7[d]
+                            for hx in horarios_ex:
+                                if hx.get("activo") is False:
+                                    continue
+                                if entero(hx.get("dia_semana")) != ds_num:
+                                    continue
+                                ex_vd = _fecha_ag(hx.get("vigente_desde")) or date.min
+                                ex_vh = _fecha_ag(hx.get("vigente_hasta")) or date.max
+                                if max(ex_vd, n_vd) > min(ex_vh, n_vh):
+                                    continue
+                                ex_ini = _min_ag(hx.get("hora_inicio"))
+                                ex_fin = _min_ag(hx.get("hora_fin"))
+                                if ex_ini is not None and ex_fin is not None and nuevo_ini_m < ex_fin and ex_ini < nuevo_fin_m:
+                                    rango_ex = formato_rango_horario(hora_txt(hx.get("hora_inicio")), hora_txt(hx.get("hora_fin")))
+                                    cruces.append(f"{d} ({rango_ex})")
+                                    break
+                        if cruces:
+                            st.error(
+                                "Ya existe una jornada activa que se cruza en el horario y vigencia seleccionados: "
+                                + ", ".join(cruces)
+                                + "."
+                            )
+                        else:
+                            filas_ht = [
+                                {
+                                    "dia_semana": DIAS_MAP_1_7[d],
+                                    "hora_inicio": hhi.strftime("%H:%M:%S"),
+                                    "hora_fin": hhf.strftime("%H:%M:%S"),
+                                    "vigente_desde": hv_desde.isoformat(),
+                                    "vigente_hasta": hv_hasta.isoformat() if hv_hasta is not None else None,
+                                    "activo": True,
+                                }
+                                for d in hdias_sel
+                            ]
+                            sb().table("horario_trabajo").insert(filas_ht).execute()
+                            invalidar()
+                            ss["pers_msg"] = ("ok", f"Horario laboral guardado correctamente ({', '.join(hdias_sel)}).")
+                            st.rerun()
                     except Exception as e:  # noqa: BLE001
                         st.error(f"Error al guardar horario: {e}")
 
     with c2:
         with st.container(key="panel_pers_bloqueo"):
-            panel_cab("Bloquear horario", "Registra bloqueos (00:00 a 00:00 = todo el día) y reagenda sesiones afectadas.")
+            panel_cab("Bloquear horario", "Registra bloqueos de todo el día o por tramo horario y reagenda sesiones afectadas.")
             btipo = st.selectbox("Tipo de bloqueo", TIPOS_BLOQUEO, key="blq_tipo")
             bmot = st.text_input("Motivo", key="blq_mot", placeholder="Ej: Vacaciones, trámite médico o reunión")
             ba, bb = st.columns(2)
             bf_ini = ba.date_input("Desde", value=hoy, format="DD/MM/YYYY", key="blq_fini")
             bf_fin = bb.date_input("Hasta", value=hoy, format="DD/MM/YYYY", key="blq_ffin")
-            bh1, bh2 = st.columns(2)
-            bhi = bh1.time_input("Hora inicio", value=time(0, 0), key="blq_hi")
-            bhf = bh2.time_input("Hora fin", value=time(0, 0), key="blq_hf")
+            blq_todo_dia = st.checkbox("Todo el día", value=True, key="blq_todo_dia")
+            if not blq_todo_dia:
+                bh1, bh2 = st.columns(2)
+                bhi = bh1.time_input("Hora inicio", value=time(9, 0), key="blq_hi")
+                bhf = bh2.time_input("Hora fin", value=time(18, 0), key="blq_hf")
+            else:
+                bhi = None
+                bhf = None
             if st.button("Registrar bloqueo", type="primary", icon=":material/block:", key="btn_reg_blq", use_container_width=True):
-                if bf_fin >= bf_ini:
+                if bf_fin < bf_ini:
+                    st.error("La fecha final debe ser igual o posterior a la inicial.")
+                elif not blq_todo_dia and bhi is not None and bhf is not None and bhi >= bhf:
+                    st.error("La hora de inicio del bloqueo debe ser anterior a la hora de fin.")
+                else:
                     try:
                         payload_blq = {
                             "tipo": btipo.strip().lower(),
                             "motivo": (bmot or "").strip() or None,
                             "fecha_inicio": bf_ini.isoformat(),
                             "fecha_fin": bf_fin.isoformat(),
-                            "hora_inicio": bhi.strftime("%H:%M:%S") if bhi else None,
-                            "hora_fin": bhf.strftime("%H:%M:%S") if bhf else None,
+                            "hora_inicio": bhi.strftime("%H:%M:%S") if (not blq_todo_dia and bhi is not None) else None,
+                            "hora_fin": bhf.strftime("%H:%M:%S") if (not blq_todo_dia and bhf is not None) else None,
                         }
                         res_blq = sb().table("bloqueo_horario").insert(payload_blq).execute()
                         id_blq = entero(((res_blq.data or [{}])[0]).get("id_bloqueo"))
@@ -3933,8 +4323,6 @@ def pg_personal():
                         st.rerun()
                     except Exception as e:  # noqa: BLE001
                         st.error(f"Error al registrar bloqueo: {e}")
-                else:
-                    st.error("La fecha final debe ser igual o posterior a la inicial.")
 
             if st.button("Limpiar sesiones en bloqueos existentes", icon=":material/autorenew:", key="btn_reag_blq_pers", use_container_width=True):
                 msg_reag = reagendar_por_bloqueo()
@@ -3954,9 +4342,10 @@ def pg_personal():
             else:
                 try:
                     id_adm = entero(u_adm.get("id_admin"))
+                    adm_tel_norm = normalizar_telefono_cl(adm_tel_new) if (adm_tel_new or "").strip() else None
                     cambios_adm = {
                         "correo": adm_correo_new.strip(),
-                        "telefono": (adm_tel_new or "").strip() or None,
+                        "telefono": adm_tel_norm,
                     }
                     if id_adm is not None:
                         sb().table("administrador").update(cambios_adm).eq("id_admin", id_adm).execute()
@@ -4202,6 +4591,19 @@ def excel_informe() -> bytes:
     return buf.getvalue()
 
 
+def _normalizar_url_looker(url_raw: str | None) -> tuple[str, str]:
+    raw = _a_texto(url_raw)
+    if not raw:
+        return "", ""
+    if not re.match(r"^https?://", raw, flags=re.IGNORECASE):
+        return "", ""
+    embed_url = raw
+    if "/embed/" not in raw and "/reporting/" in raw:
+        embed_url = raw.replace("/reporting/", "/embed/reporting/", 1)
+    open_url = raw.replace("/embed/reporting/", "/reporting/", 1) if "/embed/reporting/" in raw else raw
+    return embed_url, open_url
+
+
 def pg_informes():
     ahora = datetime.now()
     a, b = st.columns([6, 1.5], vertical_alignment="center")
@@ -4216,13 +4618,35 @@ def pg_informes():
             "Panel Ejecutivo · Data Studio",
             "Visualización interactiva sincronizada con los datos de Analítica Soluciones.",
         )
-        looker_url = str(st.secrets.get("LOOKER_DASHBOARD_URL", "")).strip()
-        if looker_url:
+        if "looker_url_input" not in ss:
+            ss["looker_url_input"] = ss.get("looker_url_custom") or str(st.secrets.get("LOOKER_DASHBOARD_URL", "")).strip()
+
+        u1, u2, u3 = st.columns([5.2, 1.4, 1.6], vertical_alignment="bottom")
+        with u1:
+            url_ingresada = st.text_input(
+                "URL del informe (Data Studio / Looker Studio)",
+                key="looker_url_input",
+                placeholder="https://lookerstudio.google.com/reporting/...",
+            )
+        with u2:
+            if st.button("Actualizar URL", type="primary", icon=":material/refresh:", key="btn_act_looker", use_container_width=True):
+                ss["looker_url_custom"] = _a_texto(url_ingresada)
+                st.rerun()
+
+        url_activa = _a_texto(url_ingresada) or _a_texto(ss.get("looker_url_custom")) or str(st.secrets.get("LOOKER_DASHBOARD_URL", "")).strip()
+        embed_url, open_url = _normalizar_url_looker(url_activa)
+        with u3:
+            if open_url:
+                st.link_button("Abrir en pestaña", open_url, icon=":material/open_in_new:", use_container_width=True)
+
+        if embed_url:
             components.iframe(
-                src=looker_url,
+                src=embed_url,
                 height=780,
                 scrolling=False,
             )
+        elif url_activa:
+            st.warning("Ingresa una URL válida que comience con http:// o https://.")
         else:
             st.info("No se ha configurado aún la URL del informe de Data Studio.")
     pie_admin()
@@ -4263,10 +4687,10 @@ def datos_cliente():
         est = norm_estado(r["estado_proyecto"])
         et_nom, av_et, hist = avance_por_etapa(idp, est, pe, etapas_id)
         max_ord = int(hist["orden"].max()) if not hist.empty else 0
-        if max_ord >= len(ETAPAS_PROYECTO):
+        if max_ord >= len(ETAPAS_PROYECTO) or est == ESTADO_TERMINADO:
             est = ESTADO_TERMINADO
             av_et = 100.0
-        elif max_ord >= 2 and est == ESTADO_POR_INICIAR:
+        elif (max_ord >= 1 or av_et > 0) and est == ESTADO_POR_INICIAR:
             est = ESTADO_EN_CURSO
 
         pres_base = float(pd.to_numeric(r.get("presupuesto"), errors="coerce") or 0.0)
@@ -4485,8 +4909,14 @@ def guardar_perfil():
         err["pf_nombre"] = "Ingresa tu nombre."
     if not valida_correo(s.get("pf_correo", "")):
         err["pf_correo"] = "Ingresa un correo electrónico válido."
-    if s.get("pf_tel") and not valida_telefono(s["pf_tel"]):
-        err["pf_tel"] = "Ingresa un teléfono válido."
+    tel_norm = None
+    tel_raw = (s.get("pf_tel") or "").strip()
+    if tel_raw:
+        tel_norm = normalizar_telefono_cl(tel_raw)
+        if not tel_norm:
+            err["pf_tel"] = "Ingresa un teléfono chileno válido (Ej: +56 9 1234 5678)."
+        elif telefono_asignado_a_otro_cliente(tel_norm, id_cliente_actual=entero(u.get("id_cliente"))):
+            err["pf_tel"] = "Este teléfono ya está asignado a otro cliente."
     s["errores"] = err
     if err:
         s["resultado_pf"] = None
@@ -4494,7 +4924,7 @@ def guardar_perfil():
     cambios = {
         "nombre_cliente": s["pf_nombre"].strip(),
         "correo_cliente": s["pf_correo"].strip(),
-        "telefono_cliente": (s.get("pf_tel") or "").strip() or None,
+        "telefono_cliente": tel_norm,
         "nombre_empresa": (s.get("pf_empresa") or "").strip() or None,
         "region_cliente": s.get("pf_region"),
         "comuna_cliente": s.get("pf_comuna"),
@@ -4502,6 +4932,9 @@ def guardar_perfil():
     try:
         sb().table("cliente").update(cambios).eq("id_cliente", entero(u["id_cliente"])).execute()
         s["usuario"] = {**u, **cambios}
+        if tel_norm:
+            s["pf_tel"] = tel_norm
+        invalidar()
         s["resultado_pf"] = ("ok", "Tus datos se guardaron correctamente.")
     except Exception as e:  # noqa: BLE001
         s["resultado_pf"] = ("error", f"No se pudieron guardar tus datos: {e}")
